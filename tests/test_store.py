@@ -56,3 +56,15 @@ def test_only_old_finished_rows_are_pruned(tmp_path, monkeypatch):
 def test_the_file_is_private(tmp_path):
     open_store(tmp_path / "data")
     assert stat.S_IMODE((tmp_path / "data" / "requests.db").stat().st_mode) == 0o600
+
+
+def test_the_file_of_version_0_1_is_taken_over_once(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    open_store(old).claim("r-1", "c")
+    store = store_module.RequestStore(new)
+    store.open(old)
+    assert store.known("r-1") and not store.claim("r-1", "c") and not (old / "requests.db").exists()
+    assert stat.S_IMODE((new / "requests.db").stat().st_mode) == 0o600
+    open_store(old).claim("r-2", "c")  # a file that shows up later is not mixed in
+    store.open(old)
+    assert store.known("r-1") and not store.known("r-2")

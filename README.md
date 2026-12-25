@@ -4,10 +4,14 @@ An Amazon SQS platform plugin for [Hermes Agent](https://github.com/NousResearch
 queue, runs each message as an agent turn and, if you want one, writes the outcome to a reply queue or a DynamoDB
 table. The gateway only makes outbound connections, and no model runs while the queue is empty.
 
-Built and tested against Hermes 1.0.8 and 1.1.1 on Python 3.14.
+Built on the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
+For an older Hermes use [v0.1.0](https://github.com/aiordanescu/hermes-sqs/tree/v0.1.0).
 
-**Talk to Hermes through an Amazon Echo:** [alexa/](alexa/README.md) has an Alexa skill that uses this plugin, with nothing at
-home open to the internet.
+## A real use: Hermes on an Amazon Echo
+
+"Alexa, ask Hermes what's on my calendar tomorrow." [alexa/](alexa/README.md) has the whole thing: the skill, its Lambda, the
+AWS template and a setup guide. Nothing at home is open to the internet. It is also an example of a caller that waits for its
+answer, if you want to build your own.
 
 ## Install
 
@@ -31,6 +35,9 @@ SQS_REPLY_TABLE=replies
 ```
 
 `Polling queue requests, replies go to table replies` in the gateway log means it works.
+
+**Updating from 0.1:** replace the folder and restart the gateway. The list of handled requests moves along by itself. Each
+conversation starts fresh once, because Hermes now files them under the queue's name.
 
 ## Configuration
 
@@ -82,7 +89,7 @@ agent:
     gpt-6.3-astra: medium  # applies to this model everywhere
 ```
 
-A `conversation_id` works in place of the queue's name, for that conversation only.
+A `conversation_id` works in place of the queue's name, for that conversation only. If the queue has an entry too, that one wins.
 
 ### AWS resources
 
@@ -154,11 +161,11 @@ paths and image links stay in the text.
 
 ## What is guaranteed
 
-- **At most one run per `request_id`.** The plugin records the id in a local SQLite file before the turn starts and never
-  starts it again, also after a restart. It is kept for 15 days; SQS keeps a message for at most 14. The file is
+- **At most one run per `request_id`.** The plugin records the id in a local SQLite file right before the first model call and
+  never starts it again, also after a restart. It is kept for 15 days; SQS keeps a message for at most 14. The file is
   `requests.db` under `~/.hermes/plugin-data/`. If you delete it, or run two gateways with different Hermes homes on one
   queue, this guarantee is gone.
-- **Never late.** `expires_at` is checked right before the turn and again right before the first model call. It limits when
+- **Never late.** `expires_at` is checked when its turn comes and again right before the first model call. It limits when
   work may start, not how long it takes.
 - **One at a time per conversation.** Different conversations run side by side. A standard queue doesn't keep order.
 - **One outcome per request.** The table keeps the first one. A reply queue can receive the same outcome twice if the
@@ -167,12 +174,17 @@ paths and image links stay in the text.
 What happens to a message:
 
 1. It is received and hidden from other readers, and stays hidden while it waits for its conversation.
-2. When its turn comes, it is recorded and then deleted from the queue. Malformed and expired ones too, so they never loop.
+2. When its turn comes, Hermes gets it. Right before the first model call it is recorded, and then deleted from the queue.
+   Malformed and expired ones are recorded and deleted too, so they never loop.
 3. The agent runs, then the outcome is stored locally and delivered. A failed delivery is retried until it works.
+
+If Hermes turns the message away before step 2 is done, for example while it shuts down, the message goes back to the queue for
+5 to 60 seconds. After 8 deliveries the outcome is `not_run`. If the queue has a dead-letter queue, set its `maxReceiveCount`
+above 8.
 
 If the gateway crashes:
 
-- **Before step 2:** SQS delivers the message again after up to 30 seconds and it runs normally, unless it expired.
+- **Before it is recorded:** SQS delivers the message again after up to 30 seconds and it runs normally, unless it expired.
 - **During the turn:** the turn is lost, not repeated. The next start reports `interrupted`. Some of the work may be done.
 - **After the turn:** the stored outcome is delivered at the next start.
 
@@ -186,8 +198,18 @@ up in the log, at the first reply.
 ## Limits
 
 - `max_concurrency` counts waiting messages too, so many messages in one conversation can hold up the others.
-- The plugin does not start in Hermes' proxy mode (`GATEWAY_PROXY_URL`): it could not tell an answer from a failure there.
+- It doesn't work in Hermes' proxy mode, where it can't tell an answer from a failure. With `GATEWAY_PROXY_URL` it refuses to
+  start. It can't see `gateway.proxy_url` in `config.yaml`; there every request ends as `not_run`, although it may have run.
 - The agent can't send anything later, so background tasks can't report back.
+- Hermes waits for subagents within the turn, unless you turned on `display.interim_assistant_messages` for everything. Then
+  turn it off for this platform, or the answer is only "I started a subagent":
+
+  ```yaml
+  display:
+    platforms:
+      sqs:
+        interim_assistant_messages: false
+  ```
 
 ## Security
 

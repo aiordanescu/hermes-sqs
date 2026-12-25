@@ -1,3 +1,3 @@
-from .adapter import register
+from .adapter import plugin
 
-__all__ = ["register"]
+__all__ = ["plugin"]

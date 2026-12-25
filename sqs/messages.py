@@ -122,3 +122,35 @@ def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
     if not cut:
         cut = text[:limit + 1].rpartition(" ")[0].rstrip() or text[:limit]
     return cut, True
+
+
+_STRIP_RULES = tuple((re.compile(pattern, flags), replacement) for pattern, replacement, flags in (
+    (r"^[ \t]*```[^\n]*\n?", "", re.M),
+    (r"`([^`\n]+)`", r"\1", 0),
+    (r"!?\[([^\]\n]*)\]\([^)\s]+(?:\s+\"[^\"]*\")?\)", r"\1", 0),  # the label stays, the address goes
+    (r"^[ \t]*#{1,6}[ \t]+", "", re.M),
+    (r"(\*\*\*|\*\*|\*)(?=\S)(.+?)(?<=\S)\1", r"\2", re.S),
+    (r"(?<!\w)(___|__|_)(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", re.S),
+    (r"\n{3,}", "\n\n", 0)))
+
+
+def strip_markdown(text: str) -> str:
+    """Plain text for a voice: no emphasis, headings, code marks or link addresses."""
+    for pattern, replacement in _STRIP_RULES:
+        text = pattern.sub(replacement, text)
+    return text.strip()
+
+
+def with_attachments(answer: str, final: str, sources: list[str]) -> str:
+    """The answer with the links and paths that Hermes cut out of ``final`` to send as attachments. That is the
+    model's own ``answer``, unless Hermes changed more than that, such as a secret; then they follow ``final``."""
+    def squash(text: str) -> str:
+        return "".join(text.split())
+
+    left = answer
+    for source in sources:
+        name = re.escape(source)
+        left = re.sub(rf"!?\[[^\]\n]*\]\({name}\)|<img\b[^>]*{name}[^>]*>|(?:MEDIA:\s*)?[`\"']?{name}[`\"']?", "", left)
+    if squash(left) == squash(final):
+        return re.sub(r"MEDIA:\s*(?=\S)", "", answer)
+    return "\n".join([final, *(source for source in dict.fromkeys(sources) if source not in final)]).strip()

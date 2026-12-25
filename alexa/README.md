@@ -31,7 +31,8 @@ leave the gateway's default alone, see "A model of its own" in the [README](../R
 ### Another name
 
 `--name` is what the assistant is called, `--say` is what you say to Alexa. They can differ, which helps when Alexa mishears
-the name:
+the name. Short or foreign names often go wrong: Alexa takes them for a word it already knows. Pick plain English words that
+it doesn't use for something else, and try them on a real Echo.
 
 ```sh
 python alexa/build.py --name Jarvis --say "my butler"

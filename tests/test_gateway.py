@@ -305,14 +305,15 @@ def test_voice_style_and_user_display_settings(aws, model, gateway):
     assert text.startswith("Done:") and "Let me look" not in text
 
 
-def test_a_model_for_the_whole_queue(aws, model, gateway):
+@pytest.mark.parametrize("whole_queue", [True, False])
+def test_a_model_for_the_queue_or_for_one_conversation(aws, model, gateway, whole_queue):
     queue, table = aws.queue(), aws.table()
-    override = {queue.rpartition("/")[2]: {"model": "quick"}}
+    override = {queue.rpartition("/")[2] if whole_queue else "b": {"model": "quick"}}
     gateway(queue, SQS_REPLY_TABLE=table, config={"platforms": {"sqs": {"channel_overrides": override}}})
     for conversation in ("a", "b"):
         aws.put(queue, text="[[say hello]]", request_id=f"m-{conversation}", conversation_id=conversation)
         assert reply(aws, table, f"m-{conversation}")["text"] == "hello"
-    assert {request["model"] for request in model.requests} == {"quick"}
+    assert [request["model"] for request in model.requests] == ["quick" if whole_queue else "fake", "quick"]
 
 
 def test_one_way(aws, model, gateway):

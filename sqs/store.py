@@ -1,6 +1,6 @@
 """Which requests were already started, and replies not delivered yet. SQLite, so it survives a restart.
 
-A row is written right before a turn starts and is never started again. Request text is not stored; a
+A row is written right before the first model call of a turn and is never started again. Request text is not stored; a
 reply is stored only until it has been delivered.
 """
 
@@ -28,14 +28,34 @@ class RequestStore:
         conn.execute("PRAGMA secure_delete=ON")  # overwrite a delivered reply, not only unlink it
         return closing(conn)
 
-    def open(self) -> None:
+    def open(self, legacy_directory: Optional[Path] = None) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if legacy_directory is not None and not self._path.exists():
+            self._adopt(Path(legacy_directory) / self._path.name)
         os.close(os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600))
         with self._connect() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,"
                 " state TEXT NOT NULL CHECK (state IN ('running', 'unsent', 'done')), reply TEXT,"
                 " updated_at INTEGER NOT NULL)")
+
+    def _adopt(self, legacy: Path) -> None:
+        """Take over the file that version 0.1 kept elsewhere, so its requests stay known."""
+        if not legacy.is_file():
+            return
+        copy = self._path.with_suffix(".new")
+        copy.unlink(missing_ok=True)
+        os.close(os.open(copy, os.O_CREAT | os.O_RDWR, 0o600))
+        # Through SQLite: after a crash part of the old file can still be in its journal.
+        with closing(sqlite3.connect(legacy, timeout=5)) as old, closing(sqlite3.connect(copy)) as new:
+            old.backup(new)
+        os.replace(copy, self._path)
+        legacy.unlink()
+
+    def known(self, request_id: str) -> bool:
+        """Whether the request was claimed before."""
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM requests WHERE request_id = ?", (request_id,)).fetchone() is not None
 
     def claim(self, request_id: str, conversation_id: str) -> bool:
         """Durably take a request. False when it was taken before, by this process or an earlier one."""

@@ -1,15 +1,16 @@
-"""Amazon SQS platform adapter: long-poll one request queue in, one outcome per request out.
+"""Amazon SQS platform: long-poll one request queue in, one outcome per request out.
 
 config.yaml ``platforms.sqs.extra`` (each key also as an env var, which wins): ``queue_url`` (required),
 ``reply_queue_url`` or ``reply_table``, ``reply_ttl_seconds``, ``region``, ``max_concurrency``,
 ``max_reply_chars``, ``voice_style``. Credentials come from the normal AWS chain, or from
 SQS_ACCESS_KEY_ID / SQS_SECRET_ACCESS_KEY. SQS_ALLOWED_USERS lists queue names.
-Identity: whoever may write to the queue may talk to the agent. ``user_id`` is the queue name; the
-``sender`` field is an unverified label and grants nothing.
+Identity: whoever may write to the queue may talk to the agent. ``user_id`` and ``chat_id`` are the queue
+name and ``thread_id`` is the conversation; the ``sender`` field is an unverified label and grants nothing.
 
-Life of a request: receive -> wait for its conversation -> check expiry -> claim in SQLite -> delete from
-SQS -> run -> record the outcome in SQLite -> deliver it. After the claim it never runs again, so a crash
-can lose a turn but not repeat one; the next start reports such a request as ``interrupted``.
+Life of a request: receive -> wait for its conversation -> check expiry -> hand it to Hermes -> claim it in
+SQLite right before the first model call -> delete from SQS -> run -> record the outcome in SQLite -> deliver
+it. After the claim it never runs again, so a crash can lose a turn but not repeat one; the next start reports
+such a request as ``interrupted``. A request that Hermes turned away before the claim goes back to SQS.
 """
 
 import asyncio
@@ -19,11 +20,8 @@ import logging
 import random
 import re
 import sqlite3
-import sys
 import threading
 import time
-import types
-from pathlib import Path
 from typing import Any, Callable, Optional
 from weakref import WeakValueDictionary
 
@@ -37,14 +35,14 @@ try:
 except ImportError:
     BOTO3_AVAILABLE = False
 
-from gateway.config import Platform, PlatformConfig
-from gateway.platforms._shared import extra_or_secret, get_scoped_secret, seed_extra_from_env
-from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, SendResult
-from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import strip_markdown
-from gateway.session_context import get_session_env
+from hermes_sdk import HookContext, Plugin, Services, turn as turn_hooks
+from hermes_sdk.hooks import BlockTurn, TurnEnded, TurnInput, TurnReply
+from hermes_sdk.platform import (
+    ApprovalCard, Authorized, ChatInfo, Dispatch, Inbound, Media, Outbound, Platform, PlatformDashboard,
+    PlatformSettings, PlatformTraits, Receipt, ReportFailure)
 
-from .messages import MAX_REPLY_CHARS, Request, cut_at_sentence, parse_request, reply_record
+from .messages import (
+    MAX_REPLY_CHARS, Request, cut_at_sentence, parse_request, reply_record, strip_markdown, with_attachments)
 from .store import RequestStore
 
 logger = logging.getLogger(__name__)
@@ -66,28 +64,78 @@ _MISSING_CODES = frozenset({
 PLATFORM_HINT = (
     "You are answering a request that arrived through an Amazon SQS queue. Only your final answer is returned, "
     "once, as text without attachments. Nobody can answer a question or approve a command during this turn, and "
-    "you cannot send anything later, so finish the work now and say plainly what you could not do.")
+    "you cannot send anything later, so wait for background work, finish now and say plainly what you could not do.")
+DENY_REASON = "This request came through a queue, so nobody can approve commands."
 VOICE_PROMPT = (
     "Your answer will be read aloud. Reply in a few short, plain sentences. Do not use markdown, lists, "
     "tables, links, code or emojis. Write numbers and units the way a person would say them.")
 
 
 class _Turn:
-    """One request while Hermes runs it. The hooks below fill it in from worker threads."""
+    """One request while Hermes has it. Hooks fill it in from worker threads, the transport from the loop."""
 
-    def __init__(self, request: Request):
+    def __init__(self, request: Request, store: RequestStore):
         self.request = request
-        self.done = asyncio.Event()
-        self.expired = self.stopped = False
-        self.ended: Optional[dict[str, Any]] = None  # on_session_end's own verdict
+        self._store = store
+        self._loop = asyncio.get_running_loop()
+        self._changed = asyncio.Event()
+        self._lock = threading.Lock()  # begin() against close()
+        self.closed = False
+        self.working = False  # between processing_started and processing_finished
+        self.began = False  # claimed, the model may have been called
+        self.stopped = False
+        self.turned_away = False  # Hermes answered without starting a turn, for example while it shuts down
+        self.problem = ""  # why begin() refused: expired, duplicate, store
+        self.turn_id: Optional[str] = None
+        self.ended: Optional[TurnEnded] = None  # Hermes' own verdict
         self.answer = ""  # the model's final text
         self.final: Optional[str] = None  # what Hermes sent as the final reply
+        self.attachments: list[str] = []  # links and paths Hermes cut out of the final reply
+
+    def signal(self) -> None:
+        with contextlib.suppress(RuntimeError):  # the loop is closed
+            self._loop.call_soon_threadsafe(self._changed.set)
+
+    async def until(self, check: Callable[[], Any], timeout: Optional[float] = None) -> bool:
+        """Wait for ``check()``; False when the time ran out first."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout):
+                while not check():
+                    self._changed.clear()
+                    await self._changed.wait()
+        return bool(check())
+
+    def begin(self, turn_id: Optional[str]) -> bool:
+        """The last moment before work begins: claim the request, durably. Worker thread."""
+        with self._lock:
+            if self.closed:
+                return False
+            if not self.began:
+                if self.request.expired():
+                    self.problem = "expired"
+                else:
+                    try:
+                        if not self._store.claim(self.request.request_id, self.request.conversation_id):
+                            self.problem = "duplicate"
+                    except sqlite3.Error as exc:
+                        logger.error("Could not claim request %s (%s)", self.request.request_id, type(exc).__name__)
+                        self.problem = "store"
+            if not self.problem:
+                self.began = self.working = True
+            self.turn_id, self.ended = turn_id, None
+        self.signal()
+        return self.began
+
+    def close(self) -> None:
+        """Nothing begins after this."""
+        with self._lock:
+            self.closed = True
 
 
-# (queue name, request_id) -> _Turn, shared by the adapter and the hooks. It lives outside this module
-# because a forced plugin reload imports the module again while the old adapter keeps running.
-_TURNS: dict[tuple[str, str], _Turn] = sys.modules.setdefault(
-    "hermes_sqs_turns", types.ModuleType("hermes_sqs_turns")).__dict__.setdefault("turns", {})
+# (queue name, conversation) -> its one open request, shared by the transport and the hooks.
+_TURNS: dict[tuple[str, str], _Turn] = {}
+# Whether Hermes calls this plugin's hooks here. It does not in gateway proxy mode, where another Hermes works.
+_hooks_run = threading.Event()
 
 
 def _error_code(exc: BaseException) -> str:
@@ -97,63 +145,74 @@ def _error_code(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def _needs_fixing(exc: BaseException) -> str:
-    """The fatal code for an error that waiting will not cure, or "" for an outage or throttling."""
-    code = _error_code(exc)
-    if code in _MISSING_CODES:
-        return "sqs_queue_missing"
-    if code in _AUTH_CODES or isinstance(exc, (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError)):
-        return "sqs_auth_failed"
-    return ""
+def _needs_fixing(exc: BaseException) -> bool:
+    """An error that waiting will not cure, unlike an outage or throttling."""
+    return _error_code(exc) in _MISSING_CODES | _AUTH_CODES or isinstance(
+        exc, (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError))
 
 
 def _queue_name(url: str) -> str:
     return url.rstrip("/").rpartition("/")[2]
 
 
-def _int_setting(extra: dict, key: str, env: str, default: int, low: int, high: int) -> int:
-    value = int(extra_or_secret(extra, key, env, default))
-    if not low <= value <= high:
+def _setting(services: Services, settings: PlatformSettings, key: str, default: Any = "") -> Any:
+    """``SQS_<KEY>`` from the environment, else ``platforms.sqs.extra.<key>``."""
+    value = services.secrets.get(f"SQS_{key.upper()}")
+    if value is None or not value.strip():
+        value = settings.extra.get(key)
+    return default if value is None or value == "" else value
+
+
+def _number(value: Any, key: str, low: int, high: int) -> int:
+    number = int(value)
+    if not low <= number <= high:
         raise ValueError(f"{key} must be between {low} and {high}")
-    return value
+    return number
 
 
-class SqsAdapter(BasePlatformAdapter):
+class SqsTransport:
     """SQS long poll in; SQS message or DynamoDB item out."""
 
-    SUPPORTS_MESSAGE_EDITING = False
-    supports_async_delivery = False  # a later message would have no request to answer
-    interactive_resume = False
     WAIT_SECONDS = 20  # SQS long-poll maximum
     # Short, because a message can be held by nobody: after a crash, or when a stopped gateway's last long
     # poll still takes one. A message that waits here is kept hidden by a heartbeat.
     VISIBILITY_SECONDS = 30
     HEARTBEAT_SECONDS = 10
     REPLY_RETRY_SECONDS = (0.5, 2)
-    TURN_CHECK_SECONDS = 5
+    # How long Hermes may leave a request alone before it goes back to SQS. After a start Hermes sets messages
+    # aside until it has restored its sessions, and runs them then.
+    START_SECONDS = 120
+    FINISH_SECONDS = 60  # from Hermes' end report to the end of its processing
+    SETTLE_SECONDS = 0.5  # Hermes frees a conversation just after it reports the end
+    TURNED_AWAY_SECONDS = (5, 10, 20, 40, 60)
+    MAX_RECEIVES = 8  # after that a request Hermes keeps turning away is answered with not_run
     CLOSE_SECONDS = 3.5  # the gateway gives disconnect() 5 seconds
 
-    def __init__(self, config: PlatformConfig, data_dir: Path):
-        super().__init__(config=config, platform=Platform("sqs"))
-        extra = config.extra or {}
-        self._queue_url = str(extra_or_secret(extra, "queue_url", "SQS_QUEUE_URL")).strip()
+    def __init__(self, services: Services, settings: PlatformSettings):
+        def text(key: str) -> str:
+            return str(_setting(services, settings, key)).strip()
+
+        self._services = services
+        self._queue_url = text("queue_url")
         self._queue = _queue_name(self._queue_url)
-        self._reply_queue_url = str(extra_or_secret(extra, "reply_queue_url", "SQS_REPLY_QUEUE_URL")).strip()
-        self._reply_table = str(extra_or_secret(extra, "reply_table", "SQS_REPLY_TABLE")).strip()
+        self._reply_queue_url = text("reply_queue_url")
+        self._reply_table = text("reply_table")
         match = _REGION_RE.match(self._queue_url)
-        self._region = str(extra_or_secret(extra, "region", "SQS_REGION")).strip() or (match[1] if match else "")
-        self._voice = str(extra_or_secret(extra, "voice_style", "SQS_VOICE_STYLE")).strip().lower() in _TRUTHY
+        self._region = text("region") or (match[1] if match else "")
+        self._voice = text("voice_style").lower() in _TRUTHY
         self._keys = {}
-        if key_id := str(get_scoped_secret("SQS_ACCESS_KEY_ID", "")).strip():
+        if key_id := (services.secrets.get("SQS_ACCESS_KEY_ID") or "").strip():
             self._keys = {"aws_access_key_id": key_id,
-                          "aws_secret_access_key": str(get_scoped_secret("SQS_SECRET_ACCESS_KEY", "")).strip()}
+                          "aws_secret_access_key": (services.secrets.get("SQS_SECRET_ACCESS_KEY") or "").strip()}
         self._config_error = ""
+
+        def number(key: str, default: int, low: int, high: int) -> int:
+            return _number(_setting(services, settings, key, default), key, low, high)
+
         try:
-            self._ttl = _int_setting(extra, "reply_ttl_seconds", "SQS_REPLY_TTL_SECONDS",
-                                     DEFAULT_REPLY_TTL_SECONDS, 60, 365 * 86_400)
-            self._slots = _int_setting(extra, "max_concurrency", "SQS_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY, 1, 50)
-            self._max_reply = _int_setting(extra, "max_reply_chars", "SQS_MAX_REPLY_CHARS",
-                                           MAX_REPLY_CHARS, 1, MAX_REPLY_CHARS)
+            self._ttl = number("reply_ttl_seconds", DEFAULT_REPLY_TTL_SECONDS, 60, 365 * 86_400)
+            self._slots = number("max_concurrency", DEFAULT_MAX_CONCURRENCY, 1, 50)
+            self._max_reply = number("max_reply_chars", MAX_REPLY_CHARS, 1, MAX_REPLY_CHARS)
         except (TypeError, ValueError) as exc:
             self._config_error = f"Bad SQS setting: {exc}"
         if not self._queue:
@@ -162,54 +221,53 @@ class SqsAdapter(BasePlatformAdapter):
             self._config_error = "Set SQS_REPLY_QUEUE_URL or SQS_REPLY_TABLE, not both"
         elif self._reply_queue_url == self._queue_url:
             self._config_error = "The reply queue must not be the request queue"
-        self._store = RequestStore(data_dir)
+        self._store = RequestStore(services.data_dir)
         self._sqs = self._dynamodb = None
+        self._dispatch: Optional[Dispatch] = None
+        self._report_failure: Optional[ReportFailure] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._handlers: set[asyncio.Task] = set()
+        self._denials: set[asyncio.Task] = set()
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._sending: set[str] = set()
         self._outbox_failures, self._outbox_retry_at = 0, 0.0
+        self._paused_until = 0.0
         self._closing = threading.Event()
 
     # -- Connection lifecycle -----------------------------------------------
 
-    async def connect(self, *, is_reconnect: bool = False) -> bool:
-        if not BOTO3_AVAILABLE:
-            return self._refuse("missing_dependency", "boto3 is not installed (pip install boto3)", retryable=False)
+    async def connect(self, dispatch: Dispatch, *, report_failure: ReportFailure, is_reconnect: bool,
+                      authorized: Authorized) -> bool:
+        self._dispatch, self._report_failure = dispatch, report_failure
         if self._config_error:
-            return self._refuse("config_error", self._config_error, retryable=False)
+            return await self._refuse(self._config_error, retryable=False)
         # Another Hermes would run the turns, and its hooks, which tell an answer from a failure, are not here.
-        proxy_url = getattr(self.gateway_runner, "_get_proxy_url", None)
-        if proxy_url is not None and proxy_url():
-            return self._refuse("config_error", "SQS does not work in gateway proxy mode", retryable=False)
+        if (self._services.secrets.get("GATEWAY_PROXY_URL") or "").strip():
+            return await self._refuse("SQS does not work in gateway proxy mode", retryable=False)
         # Checked here so that a missing allowlist entry leaves the messages in the queue.
-        if self._is_sender_authorized(self._queue, "dm", self._queue) is False:
-            return self._refuse("not_allowed", f"Queue {self._queue!r} is not in SQS_ALLOWED_USERS", retryable=False)
-        if not self._acquire_platform_lock("sqs", self._queue_url, f"SQS queue {self._queue}"):
-            return False
+        if not await authorized(self._queue, "dm", self._queue):
+            return await self._refuse(f"Queue {self._queue!r} is not in SQS_ALLOWED_USERS", retryable=False)
         try:
             self._sqs, self._dynamodb = await self._call(self._make_clients)
             await self._call(self._sqs.get_queue_attributes, QueueUrl=self._queue_url, AttributeNames=["QueueArn"])
-            await asyncio.to_thread(self._store.open)
+            await asyncio.to_thread(self._store.open, self._services.legacy_data_dir)
             await self._report_interrupted()
         except Exception as exc:
-            self._release_platform_lock()
             if isinstance(exc, NoRegionError):
-                return self._refuse("config_error", "SQS_REGION is not set", retryable=False)
-            code = _needs_fixing(exc) or ("sqs_store_failed" if isinstance(exc, sqlite3.Error) else "sqs_unreachable")
-            return self._refuse(code, f"Cannot use SQS queue {self._queue}: {_error_code(exc)}", retryable=True)
+                return await self._refuse("SQS_REGION is not set", retryable=False)
+            what = "Cannot open the request store" if isinstance(exc, (sqlite3.Error, OSError)) else (
+                f"Cannot use SQS queue {self._queue}")
+            return await self._refuse(f"{what}: {_error_code(exc)}", retryable=True)
         self._closing.clear()
-        self._mark_connected()
         self._poll_task = asyncio.create_task(self._poll_loop())
-        self._wire_plugin_handlers(None)
-        logger.info("[%s] Polling queue %s, replies go to %s", self.name, self._queue,
+        logger.info("[sqs] Polling queue %s, replies go to %s", self._queue,
                     f"queue {_queue_name(self._reply_queue_url)}" if self._reply_queue_url
                     else f"table {self._reply_table}" if self._reply_table else "nobody (one-way)")
         return True
 
-    def _refuse(self, code: str, message: str, *, retryable: bool) -> bool:
-        logger.error("[%s] %s", self.name, message)
-        self._set_fatal_error(code, message, retryable=retryable)
+    async def _refuse(self, message: str, *, retryable: bool) -> bool:
+        logger.error("[sqs] %s", message)
+        await self._report_failure(message, retryable=retryable)
         return False
 
     def _make_clients(self) -> tuple[Any, Any]:
@@ -220,21 +278,20 @@ class SqsAdapter(BasePlatformAdapter):
         return session.client("sqs", config=config), dynamodb
 
     async def disconnect(self) -> None:
-        self._mark_disconnected()
         self._closing.set()
-        if self._poll_task is not None:
+        if self._poll_task is not None and self._poll_task is not asyncio.current_task():
             self._poll_task.cancel()
-            self._poll_task = None
-        # cancel_background_tasks() ran before this on a shutdown; a turn still open here was not told.
-        for key, turn in list(_TURNS.items()):
-            if key[0] == self._queue and not turn.done.is_set():
-                turn.stopped = True
-                turn.done.set()
+        self._poll_task = None
+        for turn in self._open_turns():
+            turn.stopped = True
+            turn.signal()
         if self._handlers:
             _, late = await asyncio.wait(self._handlers, timeout=self.CLOSE_SECONDS)
             for task in late:  # its outcome is in the store or is reported at the next start
                 task.cancel()
-        self._release_platform_lock()
+
+    def _open_turns(self) -> list[_Turn]:
+        return [turn for (queue, _), turn in list(_TURNS.items()) if queue == self._queue]
 
     async def _call(self, fn: Callable, **kwargs: Any) -> Any:
         """Run a blocking boto3 call in a daemon thread: an executor thread stuck in a 20-second long poll
@@ -263,7 +320,7 @@ class SqsAdapter(BasePlatformAdapter):
     def _receive(self, count: int) -> list[dict[str, Any]]:
         messages = self._sqs.receive_message(
             QueueUrl=self._queue_url, MaxNumberOfMessages=count, WaitTimeSeconds=self.WAIT_SECONDS,
-            VisibilityTimeout=self.VISIBILITY_SECONDS).get("Messages", [])
+            VisibilityTimeout=self.VISIBILITY_SECONDS, AttributeNames=["ApproximateReceiveCount"]).get("Messages", [])
         if not self._closing.is_set():
             return messages
         for message in messages:  # nobody waits for this poll any more: hand them back
@@ -272,20 +329,13 @@ class SqsAdapter(BasePlatformAdapter):
                     QueueUrl=self._queue_url, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0)
         return []
 
-    def _gateway_busy(self) -> bool:
-        """True while Hermes shuts down or still restores its sessions after a start. It would set a message
-        aside then and return nothing, which looks like a finished turn. Until then they stay in SQS."""
-        runner = self.gateway_runner
-        return any(getattr(runner, flag, False) for flag in (
-            "_draining", "_external_drain_active", "_startup_restore_in_progress"))
-
     async def _poll_loop(self) -> None:
         failures = 0
         while True:
             await self._flush_outbox()
             free = self._slots - len(self._handlers)
-            if free <= 0 or self._gateway_busy():
-                if self._handlers:
+            if free <= 0 or time.monotonic() < self._paused_until:
+                if free <= 0:
                     await asyncio.wait(self._handlers, timeout=1, return_when=asyncio.FIRST_COMPLETED)
                 else:
                     await asyncio.sleep(1)
@@ -293,19 +343,18 @@ class SqsAdapter(BasePlatformAdapter):
             try:
                 messages = await self._call(self._receive, count=min(free, 10))
             except Exception as exc:
-                # Not while requests are open: the reconnect replaces this adapter, and their replies with it.
-                if (fatal := _needs_fixing(exc)) and not self._handlers:
-                    self._refuse(fatal, f"Cannot use SQS queue {self._queue}: {_error_code(exc)}", retryable=True)
-                    await self._notify_fatal_error()
+                # Not while requests are open: the reconnect replaces this transport, and their replies with it.
+                if _needs_fixing(exc) and not self._handlers:
+                    await self._refuse(f"Cannot use SQS queue {self._queue}: {_error_code(exc)}", retryable=True)
                     return
                 delay = BACKOFF_SECONDS[min(failures, len(BACKOFF_SECONDS) - 1)] * random.uniform(0.8, 1.2)
                 failures += 1
-                logger.warning("[%s] Receive failed (%s), attempt %d; next in %.0fs",
-                               self.name, _error_code(exc), failures, delay)
+                logger.warning("[sqs] Receive failed (%s), attempt %d; next in %.0fs",
+                               _error_code(exc), failures, delay)
                 await asyncio.sleep(delay)
                 continue
             if failures:
-                logger.info("[%s] Receiving again after %d failed attempts", self.name, failures)
+                logger.info("[sqs] Receiving again after %d failed attempts", failures)
                 failures = 0
             for message in messages:
                 task = asyncio.create_task(self._handle(message))
@@ -313,30 +362,44 @@ class SqsAdapter(BasePlatformAdapter):
                 task.add_done_callback(self._handlers.discard)
 
     async def _handle(self, message: dict[str, Any]) -> None:
-        """Take one SQS message to its outcome."""
+        """Take one SQS message to its outcome, or give it back."""
         receipt = message["ReceiptHandle"]
         request = parse_request(message["Body"], message["MessageId"], self._queue)
+        receives = int(message.get("Attributes", {}).get("ApproximateReceiveCount", 1))
         heartbeat = asyncio.create_task(self._keep_invisible(receipt))
         try:
             # One request at a time per conversation. Hermes would merge a second message into the running
             # turn or interrupt it, and then two requests would share one answer.
             lock = self._locks.setdefault(request.conversation_id, asyncio.Lock())
             async with lock:
-                if self._closing.is_set() or self._gateway_busy():
+                if self._closing.is_set():
                     await self._visibility(receipt, 0)
-                    return
-                claimed = await asyncio.to_thread(self._store.claim, request.request_id, request.conversation_id)
-                heartbeat.cancel()
-                await self._delete(receipt, request.request_id)
-                if not claimed:
-                    logger.warning("[%s] Dropped a duplicate of request %s", self.name, request.request_id)
-                    return
-                await self._process(request, len(message["Body"]))
+                elif await asyncio.to_thread(self._store.known, request.request_id):
+                    await self._drop_duplicate(receipt, request)
+                elif request.problem or request.expired():
+                    if request.problem:
+                        logger.warning("[sqs] Malformed request %s (%d characters): %s",
+                                       request.request_id, len(message["Body"]), request.problem)
+                    await self._answer_unrun(receipt, request, "malformed" if request.problem else "expired")
+                else:
+                    await self._run(receipt, request, receives, heartbeat)
         except Exception as exc:  # before the claim SQS redelivers it; after it the next start reports it
-            logger.error("[%s] Request %s failed in the adapter (%s)", self.name, request.request_id,
+            logger.error("[sqs] Request %s failed in the adapter (%s)", request.request_id,
                          type(exc).__name__, exc_info=logger.isEnabledFor(logging.DEBUG))
         finally:
             heartbeat.cancel()
+
+    async def _drop_duplicate(self, receipt: str, request: Request) -> None:
+        logger.warning("[sqs] Dropped a duplicate of request %s", request.request_id)
+        await self._delete(receipt, request.request_id)
+
+    async def _answer_unrun(self, receipt: str, request: Request, error: str) -> None:
+        """The outcome of a request that never reached the model. It is claimed too, so it stays the only one."""
+        if not await asyncio.to_thread(self._store.claim, request.request_id, request.conversation_id):
+            await self._drop_duplicate(receipt, request)
+            return
+        await self._delete(receipt, request.request_id)
+        await self._finish(self._record(request, error=error))
 
     async def _keep_invisible(self, receipt: str) -> None:
         """Hold a message that waits for its conversation, so SQS does not hand it out again."""
@@ -349,133 +412,165 @@ class SqsAdapter(BasePlatformAdapter):
             await self._call(self._sqs.change_message_visibility, QueueUrl=self._queue_url,
                              ReceiptHandle=receipt, VisibilityTimeout=seconds)
         except Exception as exc:  # it may come back early; the claim still keeps it from running twice
-            logger.warning("[%s] Could not set a message's visibility (%s)", self.name, _error_code(exc))
+            logger.warning("[sqs] Could not set a message's visibility (%s)", _error_code(exc))
 
     async def _delete(self, receipt: str, request_id: str) -> None:
         try:
             await self._call(self._sqs.delete_message, QueueUrl=self._queue_url, ReceiptHandle=receipt)
         except Exception as exc:  # SQS delivers it again and the claim drops it
-            logger.warning("[%s] Could not delete the message of request %s (%s)",
-                           self.name, request_id, _error_code(exc))
+            logger.warning("[sqs] Could not delete the message of request %s (%s)",
+                           request_id, _error_code(exc))
 
     # -- Running ------------------------------------------------------------
 
-    async def _process(self, request: Request, size: int) -> None:
-        text, truncated, session_task = "", False, None
-        if request.problem:
-            logger.warning("[%s] Malformed request %s (%d characters): %s",
-                           self.name, request.request_id, size, request.problem)
-            error = "malformed"
-        elif request.expired():
-            error = "expired"
-        else:
-            logger.info("[%s] Request %s started (conversation %s, sender %s, %d characters)", self.name,
-                        request.request_id, request.conversation_id, request.sender or "-", len(request.text))
-            try:
-                turn, session_task = await self._run_turn(request)
-                text, error = self._outcome(turn)
-            except Exception as exc:  # it is claimed, so nothing else would ever answer it
-                logger.error("[%s] Hermes did not take request %s (%s)", self.name, request.request_id,
-                             type(exc).__name__, exc_info=logger.isEnabledFor(logging.DEBUG))
-                error = "not_run"
+    async def _run(self, receipt: str, request: Request, receives: int, heartbeat: asyncio.Task) -> None:
+        key = (self._queue, request.conversation_id)
+        turn = _TURNS[key] = _Turn(request, self._store)
+        try:
+            if not await self._start(turn):
+                # A turn Hermes was told to block, or a notice it sent, is still on its way out.
+                await turn.until(lambda: turn.began or turn.stopped or not turn.working, self.FINISH_SECONDS)
+                turn.close()  # either it has begun by now or it never will
+            heartbeat.cancel()
+            if turn.began:
+                await self._delete(receipt, request.request_id)
+                await self._finished(turn)
+        finally:
+            turn.close()
+            _TURNS.pop(key, None)
+        if turn.began:
+            text, error = self._outcome(turn)
             text, truncated = cut_at_sentence(text, self._max_reply)
-        record = reply_record(request.request_id, request.conversation_id, text=text, truncated=truncated, error=error)
-        logger.info("[%s] Request %s: %s", self.name, request.request_id, error or "ok")
-        await self._finish(record)
-        if session_task is not None:  # the conversation is free only when Hermes has let go of it
-            await asyncio.wait({session_task}, timeout=30)
+            await self._finish(self._record(request, text=text, truncated=truncated, error=error))
+        elif turn.problem == "duplicate":
+            await self._drop_duplicate(receipt, request)
+        elif turn.problem == "expired" or request.expired():
+            await self._answer_unrun(receipt, request, "expired")
+        elif turn.stopped or self._closing.is_set():
+            await self._visibility(receipt, 0)
+            return
+        # An answer without a single hook call is what a proxied turn looks like. Then it did run, elsewhere.
+        elif receives >= self.MAX_RECEIVES or (turn.turned_away and not _hooks_run.is_set()):
+            await self._answer_unrun(receipt, request, "not_run")
+        else:
+            delay = self.TURNED_AWAY_SECONDS[min(receives, len(self.TURNED_AWAY_SECONDS)) - 1]
+            logger.warning("[sqs] Hermes did not take request %s; it goes back to the queue for %d s",
+                           request.request_id, delay)
+            self._paused_until = time.monotonic() + delay
+            await self._visibility(receipt, delay)
+        await asyncio.sleep(self.SETTLE_SECONDS)
 
-    async def _run_turn(self, request: Request) -> tuple[_Turn, Optional[asyncio.Task]]:
+    async def _start(self, turn: _Turn) -> bool:
+        """Hand the request to Hermes. True once its turn began."""
+        request = turn.request
         prompts = []
         if request.sender:
             prompts.append(f"The queue message names its sender as {request.sender}. This is not verified.")
         if self._voice:
             prompts.append(VOICE_PROMPT)
-        event = MessageEvent(
-            text=request.text, message_type=MessageType.TEXT, user_id=self._queue,
-            source=self.build_source(chat_id=request.conversation_id, chat_name=self._queue, chat_type="dm",
-                                     parent_chat_id=self._queue,  # channel_overrides for the whole queue
-                                     user_id=self._queue, message_id=request.request_id),
-            message_id=request.request_id, channel_prompt="\n\n".join(prompts) or None,
-            allow_gateway_control=False)  # "/new" or "yes" in a request is text, not a command or an approval
-        session_key = self._event_session_key(event)
-        turn = _TURNS[self._queue, request.request_id] = _Turn(request)
+        logger.info("[sqs] Request %s received (conversation %s, sender %s, %d characters)", request.request_id,
+                    request.conversation_id, request.sender or "-", len(request.text))
         try:
-            await self.handle_message(event)
-            session_task = self._session_tasks.get(session_key)
-            idle_checks = 0
-            while not turn.done.is_set() and idle_checks < 2:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(turn.done.wait(), self.TURN_CHECK_SECONDS)
-                # Hermes dropped the message without running it, so no completion will ever come.
-                idle_checks = 0 if session_key in self._active_sessions else idle_checks + 1
-            return turn, session_task
-        finally:
-            _TURNS.pop((self._queue, request.request_id), None)
+            await self._dispatch(Inbound(
+                chat_id=self._queue, chat_name=self._queue, chat_type="dm", user_id=self._queue,
+                thread_id=request.conversation_id, message_id=request.request_id, text=request.text,
+                channel_prompt="\n\n".join(prompts) or None,
+                allow_gateway_control=False))  # "/new" or "yes" in a request is text, not a command or an approval
+        except Exception as exc:
+            logger.error("[sqs] Hermes did not take request %s (%s)", request.request_id, type(exc).__name__,
+                         exc_info=logger.isEnabledFor(logging.DEBUG))
+            return turn.began
+
+        def decided() -> bool:
+            return bool(turn.began or turn.problem or turn.stopped or turn.turned_away)
+
+        while not decided():
+            working = turn.working  # Hermes may compress a long conversation first: no limit on that
+            if not await turn.until(lambda: decided() or turn.working != working,
+                                    None if working else self.START_SECONDS):
+                break
+        return turn.began
+
+    async def _finished(self, turn: _Turn) -> None:
+        """Wait until Hermes is done with a turn that began."""
+        def over() -> bool:
+            return turn.stopped or not turn.working
+
+        while not over():
+            if turn.ended is None:
+                await turn.until(lambda: over() or turn.ended is not None)
+            elif not await turn.until(lambda: over() or turn.ended is None, self.FINISH_SECONDS):
+                return
 
     def _outcome(self, turn: _Turn) -> tuple[str, str]:
         """``(answer, error code)``. Hermes also sends failure notices as final replies, so a sent reply
         proves nothing; the turn's own end report decides."""
-        if turn.expired:
-            return "", "expired"
-        ended = turn.ended or {}
-        if turn.stopped or ended.get("interrupted"):
+        if turn.stopped or turn.ended is None or turn.ended.interrupted:
             return "", "interrupted"
-        if turn.ended is None:
-            return "", "not_run"
-        if ended.get("failed"):
+        if turn.ended.failed:
             return "", "agent_failed"
-        # Hermes may put reasoning or a footer around the answer when the user turned those on.
         final, answer = (turn.final or "").strip(), turn.answer.strip()
-        text = answer if answer and answer in final else final
+        if turn.attachments:
+            text = with_attachments(answer, final, turn.attachments)
+        else:  # Hermes may put reasoning or a footer around the answer when the user turned those on
+            text = answer if answer and answer in final else final
         text = _UNSENDABLE_RE.sub("\ufffd", strip_markdown(text) if self._voice else text)
         return (text, "") if text else ("", "empty_reply")
 
-    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
-                   metadata: Optional[dict[str, Any]] = None) -> SendResult:
+    def _record(self, request: Request, *, text: str = "", truncated: bool = False, error: str = "") -> dict[str, Any]:
+        logger.info("[sqs] Request %s: %s", request.request_id, error or "ok")
+        return reply_record(request.request_id, request.conversation_id, text=text, truncated=truncated, error=error)
+
+    async def send(self, message: Outbound) -> Receipt:
         """Keep the final answer of an open request; refuse everything else. Interim text must be refused,
         not swallowed: Hermes skips the final reply when it believes the same text was already delivered."""
-        turn = _TURNS.get((self._queue, str(reply_to or "")))
-        flags = metadata or {}
-        if (turn is None or turn.request.conversation_id != chat_id or not flags.get("notify")
-                or flags.get("_interim_send")):
-            logger.debug("[%s] Not delivering a non-final message (%d characters)", self.name, len(content or ""))
-            return SendResult(success=False, error="SQS delivers only the final answer to an open request")
-        if turn.final is None:
-            turn.final = content or ""
-        return SendResult(success=True, message_id=turn.request.request_id)
+        turn = _TURNS.get((self._queue, message.thread_id or "")) if message.chat_id == self._queue else None
+        if turn is not None and isinstance(message.payload, ApprovalCard):
+            task = asyncio.create_task(self._deny(turn.request.conversation_id))
+            self._denials.add(task)
+            task.add_done_callback(self._denials.discard)
+            return Receipt(success=True)
+        if turn is not None and turn.began and isinstance(message.payload, Media) and message.payload.kind != "voice":
+            # Hermes cuts image links and paths of existing files out of the text to send them as attachments.
+            # There are none here, so they go back into the answer.
+            turn.attachments.append(message.payload.source)
+            return Receipt(success=True, message_id=turn.request.request_id)
+        if (turn is not None and message.payload is None and not message.interim
+                and message.reply_to == turn.request.request_id and (message.metadata or {}).get("notify")):
+            if turn.began:
+                if turn.final is None:
+                    turn.final = message.text or ""
+                return Receipt(success=True, message_id=turn.request.request_id)
+            turn.turned_away = True
+            turn.signal()
+        logger.debug("[sqs] Not delivering a non-final message (%d characters)", len(message.text or ""))
+        return Receipt(success=False, permanent=True, error="SQS delivers only the final answer to an open request")
 
-    # Hermes cuts image links and paths of existing files out of the text to send them as attachments. There
-    # are none here, so they stay in the answer.
-    @staticmethod
-    def extract_images(content: str) -> tuple[list[tuple[str, str]], str]:
-        return [], content
+    async def _deny(self, conversation: str) -> None:
+        """Nobody can approve a command, so refuse it now instead of after the approval timeout."""
+        try:
+            await self._dispatch(Inbound(
+                chat_id=self._queue, chat_name=self._queue, chat_type="dm", user_id=self._queue,
+                thread_id=conversation, text=f"/deny {DENY_REASON}", kind="command"))
+        except Exception as exc:
+            logger.warning("[sqs] Could not refuse a command approval (%s); it waits for its timeout",
+                           type(exc).__name__)
 
-    @staticmethod
-    def extract_local_files(content: str) -> tuple[list[str], str]:
-        return [], content
+    async def processing_started(self, chat_id: str, message_id: Optional[str]) -> None:
+        for turn in self._open_turns():
+            if turn.request.request_id == message_id:
+                turn.working = True
+                turn.signal()
 
-    async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
-        """Nobody can approve: a "declined" result refuses the command now instead of after the timeout."""
-        return SendResult(success=False, error="SQS cannot ask for approval",
-                          raw_response={"success": False, "code": "egress_declined"})
+    async def processing_finished(self, chat_id: str, message_id: Optional[str], outcome: str) -> None:
+        for turn in self._open_turns():
+            if turn.request.request_id == message_id:
+                turn.working = False
+                turn.stopped = turn.stopped or outcome == "cancelled"
+                turn.signal()
 
-    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        turn = _TURNS.get((self._queue, str(event.message_id or "")))
-        if turn is not None:
-            turn.stopped = turn.stopped or outcome is ProcessingOutcome.CANCELLED
-            turn.done.set()
-
-    def reply_is_private(self, event: MessageEvent) -> bool:
-        """Keeps Hermes from resuming a turn or resending its answer after a restart, when the request may
-        have expired and its outcome was already reported."""
-        return True
-
-    async def send_typing(self, chat_id: str, metadata: Any = None) -> None:
-        return None
-
-    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-        return {"name": chat_id, "type": "dm"}
+    async def get_chat_info(self, chat_id: str) -> ChatInfo:
+        return ChatInfo(name=chat_id, kind="dm")
 
     # -- Replying -----------------------------------------------------------
 
@@ -488,8 +583,8 @@ class SqsAdapter(BasePlatformAdapter):
             try:
                 await asyncio.to_thread(self._store.finish, request_id, record if replies else None)
             except sqlite3.Error as exc:
-                logger.error("[%s] Could not store the outcome of request %s (%s)",
-                             self.name, request_id, type(exc).__name__)
+                logger.error("[sqs] Could not store the outcome of request %s (%s)",
+                             request_id, type(exc).__name__)
             if replies:
                 for delay in (*self.REPLY_RETRY_SECONDS, None):
                     if await self._deliver(record) or delay is None:
@@ -503,13 +598,13 @@ class SqsAdapter(BasePlatformAdapter):
         try:
             await self._write_reply(record)
         except Exception as exc:
-            logger.warning("[%s] Could not deliver the reply to request %s (%s); it is kept and retried",
-                           self.name, request_id, _error_code(exc))
+            logger.warning("[sqs] Could not deliver the reply to request %s (%s); it is kept and retried",
+                           request_id, _error_code(exc))
             return False
         try:
             await asyncio.to_thread(self._store.sent, request_id)
         except sqlite3.Error as exc:
-            logger.warning("[%s] Reply to request %s may be sent twice (%s)", self.name, request_id, type(exc).__name__)
+            logger.warning("[sqs] Reply to request %s may be sent twice (%s)", request_id, type(exc).__name__)
         return True
 
     async def _write_reply(self, record: dict[str, Any]) -> None:
@@ -524,7 +619,7 @@ class SqsAdapter(BasePlatformAdapter):
                 if _error_code(exc) != "ConditionalCheckFailedException":
                     raise
                 # The first outcome stands: a retry of a write that did succeed, or a reused request_id.
-                logger.info("[%s] Request %s already has a reply item", self.name, request_id)
+                logger.info("[sqs] Request %s already has a reply item", request_id)
             return
         fifo = {"MessageGroupId": record["conversation_id"], "MessageDeduplicationId": request_id}
         await self._call(
@@ -552,70 +647,82 @@ class SqsAdapter(BasePlatformAdapter):
                     return
             self._outbox_failures = 0
         except sqlite3.Error as exc:
-            logger.warning("[%s] Could not read undelivered replies (%s)", self.name, type(exc).__name__)
+            logger.warning("[sqs] Could not read undelivered replies (%s)", type(exc).__name__)
 
     async def _report_interrupted(self) -> None:
         """Requests an earlier process started and never finished get an ``interrupted`` outcome."""
         replies = bool(self._reply_queue_url or self._reply_table)
         for request_id, conversation_id in await asyncio.to_thread(self._store.running):
-            logger.warning("[%s] Request %s was interrupted by a restart", self.name, request_id)
+            logger.warning("[sqs] Request %s was interrupted by a restart", request_id)
             record = reply_record(request_id, conversation_id, error="interrupted")
             await asyncio.to_thread(self._store.finish, request_id, record if replies else None)
 
 
-# -- Hooks --------------------------------------------------------------------
+# -- Plugin -------------------------------------------------------------------
+
+plugin = Plugin()
 
 
-def _hook_turn() -> Optional[_Turn]:
+def _hook_turn(ctx: HookContext) -> Optional[_Turn]:
     """The request the calling hook's agent is working on."""
-    return _TURNS.get((get_session_env("HERMES_SESSION_USER_ID", ""), get_session_env("HERMES_SESSION_MESSAGE_ID", "")))
-
-
-def _before_model(platform: str = "", **_: Any) -> Optional[dict[str, str]]:
-    """``pre_llm_call``: the last moment before work begins. Also stops any SQS turn without an open
-    request, such as one Hermes tries to continue after its outcome was reported."""
-    if platform != "sqs":  # a subagent's platform is "subagent"
+    try:
+        origin = ctx.session.origin
+    except RuntimeError:  # no session bound
         return None
-    turn = _hook_turn()
-    if turn is not None and not turn.done.is_set():
-        if not turn.request.expired():
-            return None
-        turn.expired = True
-    return {"action": "block", "message": "This request is no longer open."}
+    return _TURNS.get((origin.chat_id, origin.thread_id)) if origin is not None else None
 
 
-def _after_model(platform: str = "", assistant_response: Any = "", **_: Any) -> None:
-    if platform == "sqs" and (turn := _hook_turn()) is not None:
-        turn.answer = assistant_response if isinstance(assistant_response, str) else ""
+@plugin.on(turn_hooks.before_start)
+def _before_model(ctx: HookContext, event: TurnInput) -> Optional[BlockTurn]:
+    """The last moment before work begins. Also stops any SQS turn without an open request, such as one
+    Hermes tries to continue after its outcome was reported."""
+    _hooks_run.set()
+    if event.platform != "sqs":  # a subagent's platform is "subagent"
+        return None
+    turn = _hook_turn(ctx)
+    if turn is not None and turn.begin(event.turn_id):
+        return None
+    return BlockTurn("This request is no longer open.")
 
 
-def _turn_ended(platform: str = "", failed: bool = False, interrupted: bool = False, **_: Any) -> None:
-    if platform == "sqs" and (turn := _hook_turn()) is not None:
-        turn.ended = {"failed": failed, "interrupted": interrupted}
+@plugin.on(turn_hooks.reply_ready)
+def _after_model(ctx: HookContext, event: TurnReply) -> None:
+    if event.platform == "sqs" and (turn := _hook_turn(ctx)) is not None and turn.turn_id == event.turn_id:
+        turn.answer = event.assistant_response
 
 
-# -- Plugin registration ------------------------------------------------------
+@plugin.on(turn_hooks.end)
+def _turn_ended(ctx: HookContext, event: TurnEnded) -> None:
+    # An interrupted exit may come without a turn id.
+    if (event.platform == "sqs" and (turn := _hook_turn(ctx)) is not None and turn.began
+            and event.turn_id in (None, turn.turn_id)):
+        turn.ended = event
+        turn.signal()
 
 
-def _configured(config: Any) -> bool:
-    return bool(extra_or_secret(getattr(config, "extra", {}) or {}, "queue_url", "SQS_QUEUE_URL"))
+def _available() -> bool:
+    return BOTO3_AVAILABLE
 
 
-def _env_enablement() -> Optional[dict[str, Any]]:
-    return seed_extra_from_env((("SQS_QUEUE_URL", "queue_url", None),)) or None
+def _queue_url(services: Services, settings: PlatformSettings) -> Optional[str]:
+    return str(_setting(services, settings, "queue_url")).strip() or None
 
 
-def register(ctx) -> None:
-    """Plugin entry point, called by the Hermes plugin system at startup."""
-    ctx.register_hook("pre_llm_call", _before_model)
-    ctx.register_hook("post_llm_call", _after_model)
-    ctx.register_hook("on_session_end", _turn_ended)
-    ctx.register_platform(
-        name="sqs", label="Amazon SQS",
-        adapter_factory=lambda config: SqsAdapter(config, ctx.state.data_dir),
-        dashboard_description="Send requests to Hermes through an Amazon SQS queue.",
-        check_fn=lambda: BOTO3_AVAILABLE, validate_config=_configured, is_connected=_configured,
-        required_env=["SQS_QUEUE_URL"], install_hint="pip install boto3",
-        env_enablement_fn=_env_enablement,
-        allowed_users_env="SQS_ALLOWED_USERS", allow_all_env="SQS_ALLOW_ALL_USERS",
-        display_tier="minimal", emoji="📨", platform_hint=PLATFORM_HINT)
+def _configured(services: Services, settings: PlatformSettings) -> bool:
+    return _queue_url(services, settings) is not None
+
+
+def _seed(services: Services) -> dict[str, object]:
+    url = (services.secrets.get("SQS_QUEUE_URL") or "").strip()
+    return {"queue_url": url} if url else {}
+
+
+plugin.platform(Platform(
+    name="sqs", label="Amazon SQS", available=_available, create=SqsTransport, configured=_configured, seed=_seed,
+    credential=_queue_url,  # two profiles never read the same queue
+    cards=True,  # only to answer approval prompts at once; see SqsTransport.send
+    allowed_users_env="SQS_ALLOWED_USERS", allow_all_env="SQS_ALLOW_ALL_USERS",
+    required_env=("SQS_QUEUE_URL",), install_hint="pip install boto3",
+    dashboard=PlatformDashboard(description="Send requests to Hermes through an Amazon SQS queue."),
+    traits=PlatformTraits(supports_message_editing=False, splits_long_messages=True, display_tier="minimal",
+                          platform_hint=PLATFORM_HINT, emoji="\U0001f4e8")))

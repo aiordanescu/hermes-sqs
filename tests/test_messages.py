@@ -87,3 +87,13 @@ def test_records():
     ("abcdefghij", 4, ("abcd", True))])
 def test_cut_at_sentence(text, limit, expected):
     assert messages.cut_at_sentence(text, limit) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("# Title\n\n**Bold** and *soft* and __loud__ and _low_.", "Title\n\nBold and soft and loud and low."),
+    ("See [this](https://example.com/x_y) and ![a chart](https://example.com/a.png).", "See this and a chart."),
+    ("Run `ls -la` or\n```sh\nmake\n```\nnow", "Run ls -la or\nmake\nnow"),
+    ("snake_case_name costs 2 * 3 * 4", "snake_case_name costs 2 * 3 * 4"),
+    ("a\n\n\n\nb", "a\n\nb")])
+def test_strip_markdown(text, expected):
+    assert messages.strip_markdown(text) == expected
