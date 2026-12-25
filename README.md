@@ -7,11 +7,8 @@ table. The gateway only makes outbound connections, and no model runs while the 
 Built on the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
 For an older Hermes use [v0.1.0](https://github.com/aiordanescu/hermes-sqs/tree/v0.1.0).
 
-## A real use: Hermes on an Amazon Echo
-
-"Alexa, ask Hermes what's on my calendar tomorrow." [alexa/](alexa/README.md) has the whole thing: the skill, its Lambda, the
-AWS template and a setup guide. Nothing at home is open to the internet. It is also an example of a caller that waits for its
-answer, if you want to build your own.
+Anything that can put a message on an SQS queue can then talk to your agent, without opening a port at home: a script, a
+Lambda, a web form, a scheduled job, another agent. One example is in this repo: an [Alexa skill](#example-an-alexa-skill).
 
 ## Install
 
@@ -247,6 +244,12 @@ The gateway's AWS identity needs this and nothing more. Keep the statement for y
 ```
 
 Queues or tables encrypted with your own KMS key also need `kms:Decrypt` and `kms:GenerateDataKey` on that key.
+
+## Example: an Alexa skill
+
+[alexa/](alexa/README.md) is one complete use of the plugin: ask Hermes something through an Amazon Echo and hear the answer.
+It has the skill, its Lambda, the AWS template and a setup guide. The plugin doesn't need it. If you build your own caller
+that waits for its answer, it shows how.
 
 ## Tests
 
