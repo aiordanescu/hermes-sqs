@@ -28,7 +28,8 @@ FREE_SPEECH = (
 
 def constants() -> dict:
     """The tables in handler.py, read without importing it: that would need boto3 and a region."""
-    names = {"_LEADS", "LEAD_INTENTS", "PLAIN_INTENT", "FREE_INTENT", "CONTINUE_INTENT", "CONTINUE_SAMPLES"}
+    names = {"_LEADS", "LEAD_INTENTS", "PLAIN_INTENT", "FREE_INTENT", "CONTINUE_INTENT", "CONTINUE_SAMPLES",
+             "CANCEL_INTENT", "CANCEL_SAMPLES"}
     tree = ast.parse((HERE / "handler.py").read_text())
     tree.body = [node for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id in names]
     values: dict = {}
@@ -54,6 +55,7 @@ def interaction_model(spoken: str, others: list | tuple = ()) -> dict:
 
     intents = [{"name": f"AMAZON.{one}", "samples": []} for one in BUILT_IN]
     intents.append({"name": values["CONTINUE_INTENT"], "slots": [], "samples": list(values["CONTINUE_SAMPLES"])})
+    intents.append({"name": values["CANCEL_INTENT"], "slots": [], "samples": list(values["CANCEL_SAMPLES"])})
     intents.append(speech(values["PLAIN_INTENT"], ["ask {query}", *called]))
     intents.append({"name": values["FREE_INTENT"], "samples": ["{sentence}"],
                     "slots": [{"name": "sentence", "type": "Free_Speech"}]})  # a slot name can have only one type

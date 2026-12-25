@@ -19,6 +19,10 @@ Nothing at home has to be reachable from the internet.
 - **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
   It can't start talking on its own.
+- **Taking too long?** After "Still thinking", say "cancel", "never mind", "drop it", "scratch that", "stand down" or "abort
+  mission". The agent stops, and you can ask something else. What it already did stays done. "Stop" only closes the skill: the
+  agent keeps working, and the answer waits for you. Once the skill is closed, "Alexa, cancel" goes to Alexa, so open it again
+  first. This needs plugin 0.3.0 or later.
 - **Gateway offline:** a question nobody picked up within 5 minutes is dropped, not run late.
 - **Follow-ups** are one conversation per Amazon account, on every Echo of that account.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.

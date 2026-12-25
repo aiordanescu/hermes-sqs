@@ -153,6 +153,37 @@ def test_overlapping_requests(aws, model, gateway):
     assert sorted(model.turns) == ["say elsewhere", "say second", "slow 12 first"]
 
 
+def test_cancel(aws, model, gateway):
+    """The running turn stops, the one behind it runs and remembers the conversation. Too late changes nothing."""
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[say hello]]", request_id="c-1", conversation_id="k")
+    assert reply(aws, table, "c-1")["text"] == "hello"
+    aws.put(queue, text="[[slow 60 never heard]]", request_id="c-2", conversation_id="k")
+    wait_for(lambda: "slow 60 never heard" in model.turns, what="the slow turn")
+    aws.put(queue, text="[[say dropped in line]]", request_id="c-3", conversation_id="k")
+    aws.put(queue, text="[[history after]]", request_id="c-4", conversation_id="k")
+    wait_for(lambda: aws.held(queue) == 2, what="the waiting requests to be received")
+    began = time.monotonic()
+    for name in ("c-1", "c-3", "c-2"):
+        aws.put(queue, cancel=name, conversation_id="k")
+    assert reply(aws, table, "c-2")["error"]["code"] == "cancelled" and time.monotonic() - began < 15
+    assert reply(aws, table, "c-3")["error"]["code"] == "cancelled"
+    after = reply(aws, table, "c-4")
+    assert after["status"] == "ok" and after["text"].startswith("say hello") and after["text"].endswith("history after")
+    assert aws.item(table, "c-1")["text"] == "hello" and "say dropped in line" not in model.turns
+    wait_for(lambda: aws.left(queue) == 0, what="an empty queue")
+
+    # A command it runs is stopped too.
+    aws.put(queue, text=f"[[run sleep 5 && touch {gw.home.parent}/late]]", request_id="c-5", conversation_id="k")
+    wait_for(lambda: any(turn.startswith("run sleep") for turn in model.turns), what="the command")
+    time.sleep(1.5)
+    aws.put(queue, cancel="c-5", conversation_id="k")
+    assert reply(aws, table, "c-5")["error"]["code"] == "cancelled"
+    time.sleep(5)
+    assert not (gw.home.parent / "late").exists()
+
+
 def test_only_the_final_answer(aws, model, gateway):
     queue, table = aws.queue(), aws.table()
     gw = gateway(queue, SQS_REPLY_TABLE=table)

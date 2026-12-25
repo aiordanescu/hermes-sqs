@@ -286,6 +286,38 @@ def test_a_request_hermes_sets_aside_runs_later(aws, make):
     asyncio.run(run())
 
 
+def test_cancel_before_the_turn_began(aws, make):
+    """The model never runs: not for a request Hermes is still preparing, nor for one that arrives later."""
+    async def run():
+        table = aws.table()
+        adapter = make(aws.queue(), reply_table=table)
+        blocked = []
+
+        async def dispatch(message):
+            async def work():
+                await adapter.processing_started(message.chat_id, message.message_id)
+                aws.put(adapter._queue_url, cancel="r-1", conversation_id="c")
+                await until(lambda: aws.item(table, "r-1"))
+                blocked.append(await asyncio.to_thread(hook, "start", "c", message.chat_id))
+                await adapter.processing_finished(message.chat_id, message.message_id, "success")
+            tasks.append(asyncio.create_task(work()))
+        tasks, host = [], Host(brain=dispatch)
+        assert await host.connect(adapter)
+        try:
+            aws.put(adapter._queue_url, cancel="r-0", conversation_id="d")
+            await until(lambda: aws.item(table, "r-0"))
+            for name, conversation in (("r-0", "d"), ("r-1", "c")):
+                aws.put(adapter._queue_url, text="hi", request_id=name, conversation_id=conversation)
+            await until(lambda: blocked and aws.left(adapter._queue_url) == 0)
+        finally:
+            await adapter.disconnect()
+        assert blocked != [None] and [message.message_id for message in host.messages] == ["r-1"]
+        for name, conversation in (("r-0", "d"), ("r-1", "c")):
+            item = aws.item(table, name)
+            assert (item["error"]["code"], item["conversation_id"]) == ("cancelled", conversation)
+    asyncio.run(run())
+
+
 def test_a_notice_before_the_turn_is_not_the_answer(aws, make):
     async def run():
         table = aws.table()
@@ -459,6 +491,8 @@ REPORT = "See /tmp/r.pdf and ![x](https://example.com/a.png) now."
     ({"ended": {"failed": True}, "final": "Sorry, the provider failed"}, ("", "agent_failed")),
     ({"ended": {"interrupted": True}, "final": "partial"}, ("", "interrupted")),
     ({"stopped": True, "ended": {}, "answer": "Yes.", "final": "Yes."}, ("", "interrupted")),
+    ({"cancelled": True, "ended": {"interrupted": True}}, ("", "cancelled")),
+    ({"cancelled": True, "ended": {}, "answer": "Yes.", "final": "Yes."}, ("Yes.", "")),  # it was done first
     ({"final": "Something went wrong"}, ("", "interrupted"))])  # it began and nobody knows how it ended
 def test_outcome(make, fields, expected):
     from hermes_sdk.hooks import TurnEnded

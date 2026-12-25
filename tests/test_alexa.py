@@ -141,6 +141,31 @@ def test_a_slow_answer_is_read_out_later_and_only_once(skill):
     assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
 
 
+@pytest.mark.parametrize("intent, query", [
+    ("AMAZON.CancelIntent", None), ("Cancel_Question", None), ("Say_Anything", "stand down"),
+    ("Say_Forget", "that question")])
+def test_cancel_drops_every_open_question(skill, intent, query):
+    from test_messages import messages
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise")
+    skill.ask("that smell")
+    asked = [body["request_id"] for body in skill.queued()]
+    skill.aws.sqs.purge_queue(QueueUrl=skill.queue)
+    response = skill.request(intent=intent, query=query)
+    assert speech(response) == "Okay, dropped it. What else?" and is_open(response) and skill.pending() == []
+    parsed = [messages.parse_request(json.dumps(body), "m", "default") for body in skill.queued()]
+    assert sorted(one.cancel for one in parsed) == sorted(asked) and not any(one.problem for one in parsed)
+    assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
+
+
+def test_stop_leaves_the_question_running(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise")
+    response = skill.request(intent="AMAZON.StopIntent")
+    assert speech(response) == "Goodbye." and not is_open(response)
+    assert skill.pending() == ["what's that noise"]
+
+
 @pytest.mark.parametrize("come_back", ["launch", "what did you find"])
 def test_a_new_session_gets_the_slow_answer(skill, come_back):
     skill.gateway("It was the cat.", delay=1.2)
@@ -190,7 +215,7 @@ def test_nobody_picked_it_up(skill, monkeypatch):
     assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
 
 
-@pytest.mark.parametrize("code", ["expired", "interrupted", "not_run", "empty_reply", "agent_failed", "malformed"])
+@pytest.mark.parametrize("code", ["expired", "interrupted", "cancelled", "not_run", "empty_reply", "agent_failed", "malformed"])
 def test_failures_are_spoken_plainly(skill, code):
     skill.gateway(error=code)
     said = speech(skill.ask("that noise"))
@@ -241,7 +266,7 @@ def test_without_a_skill_id_everything_is_refused(skill, monkeypatch):
     assert skill.ask("that noise", skill="")["response"] == {} and skill.queued() == []
 
 
-@pytest.mark.parametrize("intent", ["AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.HelpIntent",
+@pytest.mark.parametrize("intent", ["AMAZON.StopIntent", "AMAZON.CancelIntent", "Cancel_Question", "AMAZON.HelpIntent",
                                     "AMAZON.FallbackIntent", "AMAZON.YesIntent", "Say_What", "Unknown"])
 def test_nothing_to_ask_sends_nothing(skill, intent):
     assert speech(skill.request(intent=intent)) and skill.queued() == []

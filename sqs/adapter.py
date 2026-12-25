@@ -11,6 +11,7 @@ Life of a request: receive -> wait for its conversation -> check expiry -> hand 
 SQLite right before the first model call -> delete from SQS -> run -> record the outcome in SQLite -> deliver
 it. After the claim it never runs again, so a crash can lose a turn but not repeat one; the next start reports
 such a request as ``interrupted``. A request that Hermes turned away before the claim goes back to SQS.
+A cancel message claims a request that has not begun, so it never will, and sends ``/stop`` to one that has.
 """
 
 import asyncio
@@ -84,6 +85,7 @@ class _Turn:
         self.working = False  # between processing_started and processing_finished
         self.began = False  # claimed, the model may have been called
         self.stopped = False
+        self.cancelled = False  # by a message on the queue
         self.turned_away = False  # Hermes answered without starting a turn, for example while it shuts down
         self.problem = ""  # why begin() refused: expired, duplicate, store
         self.turn_id: Optional[str] = None
@@ -368,6 +370,9 @@ class SqsTransport:
         receives = int(message.get("Attributes", {}).get("ApproximateReceiveCount", 1))
         heartbeat = asyncio.create_task(self._keep_invisible(receipt))
         try:
+            if request.cancel and not request.problem:  # it can't wait for the conversation it wants to stop
+                await self._cancel(receipt, request)
+                return
             # One request at a time per conversation. Hermes would merge a second message into the running
             # turn or interrupt it, and then two requests would share one answer.
             lock = self._locks.setdefault(request.conversation_id, asyncio.Lock())
@@ -388,6 +393,23 @@ class SqsTransport:
                          type(exc).__name__, exc_info=logger.isEnabledFor(logging.DEBUG))
         finally:
             heartbeat.cancel()
+
+    async def _cancel(self, receipt: str, request: Request) -> None:
+        """Stop another request. Its outcome is ``cancelled``, unless it was over before."""
+        target = Request(request.cancel, request.conversation_id)
+        turn = next((one for one in self._open_turns() if one.request.request_id == target.request_id), None)
+        if turn is not None:
+            target = turn.request
+        if await asyncio.to_thread(self._store.claim, target.request_id, target.conversation_id):
+            # It has not begun, and now it never will: whoever holds or receives it finds the claim.
+            await self._finish(self._record(target, error="cancelled"))
+        elif turn is not None and turn.working:
+            logger.info("[sqs] Stopping request %s", target.request_id)
+            turn.cancelled = True
+            await self._command(target.conversation_id, "/stop")
+        else:
+            logger.info("[sqs] Nothing to cancel: request %s is over", target.request_id)
+        await self._delete(receipt, request.request_id)
 
     async def _drop_duplicate(self, receipt: str, request: Request) -> None:
         logger.warning("[sqs] Dropped a duplicate of request %s", request.request_id)
@@ -506,7 +528,7 @@ class SqsTransport:
         """``(answer, error code)``. Hermes also sends failure notices as final replies, so a sent reply
         proves nothing; the turn's own end report decides."""
         if turn.stopped or turn.ended is None or turn.ended.interrupted:
-            return "", "interrupted"
+            return "", "cancelled" if turn.cancelled else "interrupted"
         if turn.ended.failed:
             return "", "agent_failed"
         final, answer = (turn.final or "").strip(), turn.answer.strip()
@@ -549,12 +571,16 @@ class SqsTransport:
     async def _deny(self, conversation: str) -> None:
         """Nobody can approve a command, so refuse it now instead of after the approval timeout."""
         try:
-            await self._dispatch(Inbound(
-                chat_id=self._queue, chat_name=self._queue, chat_type="dm", user_id=self._queue,
-                thread_id=conversation, text=f"/deny {DENY_REASON}", kind="command"))
+            await self._command(conversation, f"/deny {DENY_REASON}")
         except Exception as exc:
             logger.warning("[sqs] Could not refuse a command approval (%s); it waits for its timeout",
                            type(exc).__name__)
+
+    async def _command(self, conversation: str, text: str) -> None:
+        """One of the plugin's own Hermes commands. What a message says is never one."""
+        await self._dispatch(Inbound(
+            chat_id=self._queue, chat_name=self._queue, chat_type="dm", user_id=self._queue,
+            thread_id=conversation, text=text, kind="command"))
 
     async def processing_started(self, chat_id: str, message_id: Optional[str]) -> None:
         for turn in self._open_turns():

@@ -11,7 +11,7 @@ MAX_TEXT_CHARS = 32_000
 # Keeps a reply under both the 256 KiB SQS and the 400 KB DynamoDB item limits at 4 bytes a character.
 MAX_REPLY_CHARS = 60_000
 
-FIELDS = frozenset({"text", "request_id", "conversation_id", "sender", "expires_at"})
+FIELDS = frozenset({"text", "request_id", "conversation_id", "sender", "expires_at", "cancel"})
 _ID_RE = re.compile(r"[A-Za-z0-9._@=+-]{1,128}")
 _SENDER_RE = re.compile(r"[A-Za-z0-9._@=+:/-]{1,128}")
 _SENTENCE_END_RE = re.compile(r"""[.!?…]["'”’)\]]*(?=\s|$)|[。！？]|\n""")
@@ -23,6 +23,7 @@ ERRORS = {
     "agent_failed": "The agent could not complete the request.",
     "empty_reply": "The agent finished without an answer.",
     "interrupted": "The agent was stopped before it finished. Some of the work may have been done.",
+    "cancelled": "The request was cancelled. Some of the work may have been done.",
     "not_run": "The gateway did not run the request.",
 }
 
@@ -34,6 +35,7 @@ class Request:
     text: str = ""
     sender: str = ""
     expires_at: Optional[float] = None
+    cancel: str = ""  # the request_id to stop; such a message has no text and gets no outcome of its own
     problem: str = ""  # why the message is malformed; never quotes the message
 
     def expired(self) -> bool:
@@ -89,6 +91,14 @@ def parse_request(body: str, message_id: str, default_conversation: str) -> Requ
             if not isinstance(sender, str) or not _SENDER_RE.fullmatch(sender):
                 return bad("sender is not 1-128 characters of A-Z a-z 0-9 . _ @ = + : / -")
             request.sender = sender
+        cancel = data.get("cancel")
+        if cancel is not None:
+            if not isinstance(cancel, str) or not _ID_RE.fullmatch(cancel):
+                return bad("cancel is not a request_id")
+            if data.get("text") is not None:
+                return bad("a message can have text or cancel, not both")
+            request.cancel = cancel
+            return request
         if not isinstance(data.get("text"), str):
             return bad("text is missing or not a string")
         request.text = data["text"].strip()

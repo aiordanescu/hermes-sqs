@@ -56,19 +56,27 @@ CONTINUE_SAMPLES = (
     "are you finished", "did you finish", "any news", "any update", "any updates", "any luck", "give me the answer",
     "read me the answer", "what's the result", "tell me the answer", "continue", "go on", "keep going", "go ahead",
     "i'm listening", "i'm ready")
-_STOP_INTENTS = {"AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NavigateHomeIntent"}
+# Alexa has "cancel", "never mind" and "forget it" herself (AMAZON.CancelIntent). These are ours.
+CANCEL_INTENT = "Cancel_Question"
+CANCEL_SAMPLES = (
+    "drop it", "drop that", "scratch that", "kill it", "stand down", "abort", "abort mission", "abort that",
+    "cancel the question", "cancel my question", "cancel the request", "cancel my request", "forget that question",
+    "forget my question", "forget about it", "stop working on it", "stop working on that", "stop thinking")
+_STOP_INTENTS = {"AMAZON.StopIntent", "AMAZON.NavigateHomeIntent"}
 
 ANYTHING_ELSE = "Anything else?"
 ASK = "What would you like to know?"
 HELP = ("Ask me anything, for example: what's on my calendar tomorrow. If I need more time, ask me "
-        "what did you find. Say stop when you are done.")
+        "what did you find, or say drop it. Say stop when you are done.")
 NOT_UNDERSTOOD = "Sorry, I didn't get that. Try saying it another way."
 WORKING = "Still thinking."
 NO_ANSWER_YET = "I still have no answer to that. The assistant may be offline."
+DROPPED = "Okay, dropped it."
 NOTHING_OPEN = "I have nothing waiting for you. " + ASK
 UNREACHABLE = "I can't get through right now. Please try again in a moment."
 FAILED = {
     "expired": "I couldn't start on that in time, so I left it. Please ask again.",
+    "cancelled": "I dropped that one. Some of it may be done.",
     "interrupted": "I was stopped before I finished that. Some of it may be done.",
     "empty_reply": "I finished that, but I have nothing to say about it.",
     "not_run": "I couldn't start on that. Please ask again.",
@@ -94,6 +102,13 @@ def _send(user: str, text: str) -> dict:
         "text": text, "request_id": question["id"], "conversation_id": user, "sender": "alexa",
         "expires_at": now + EXPIRE_SECONDS}))
     return question
+
+
+def _cancel(user: str, questions: list) -> None:
+    """Ask the plugin to stop these. One that is over by now is left alone."""
+    for question in questions:
+        sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
+            "cancel": question["id"], "conversation_id": user, "sender": "alexa"}))
 
 
 def _replies(questions: list) -> dict:
@@ -240,6 +255,14 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
             return _say(NOTHING_OPEN, reprompt=ASK), "continue, nothing open"
         replies = _wait(pending, pending, deadline)
         return _speak_ready(user, pending, pending, replies), f"continue, {len(replies)}/{len(pending)} answered"
+
+    if name in (CANCEL_INTENT, "AMAZON.CancelIntent") or text.lower().rstrip(". ") in CANCEL_SAMPLES:
+        pending = _load_pending(user)
+        if not pending:
+            return _say("Goodbye."), "cancel, nothing open"
+        _cancel(user, pending)
+        _save_pending(user, [])
+        return _say(f"{DROPPED} What else?", reprompt=ASK), f"cancel, {len(pending)} dropped"
 
     if not text:
         return _say(NOT_UNDERSTOOD, reprompt=ASK), f"not understood ({name or kind})"

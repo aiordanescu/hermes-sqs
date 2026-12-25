@@ -122,6 +122,18 @@ Text such as `/new` or `yes` is only text, never a Hermes command or an approval
 Set your own `request_id` whenever you want a reply, and never reuse one: a second message with the same id is dropped,
 whatever it says.
 
+### Cancel
+
+To stop a request, put its `request_id` in `cancel`, with the same `conversation_id` and no `text`:
+
+```json
+{"cancel": "5f0c1c1e-0001", "conversation_id": "kitchen"}
+```
+
+A request that waits never runs, not even when the cancel arrives first. A running turn is stopped the way Hermes' `/stop` does
+it, including the commands and subagents it started. What the agent already did stays done. The request's outcome is then
+`cancelled`; if it was over before, its outcome stays as it is. The cancel message has no outcome of its own.
+
 ## Reply
 
 ```json
@@ -150,6 +162,7 @@ yourself if it matters.
 | `not_run` | Hermes did not run it | No |
 | `agent_failed` | The turn failed, for example a provider error | Maybe |
 | `interrupted` | The gateway stopped or crashed during the turn | Maybe |
+| `cancelled` | A `cancel` message stopped it | Maybe |
 | `empty_reply` | The agent finished without an answer | Maybe |
 
 Only the final answer is returned. Progress notes, tool output, commentary, questions and approval prompts are not. A
@@ -194,7 +207,7 @@ up in the log, at the first reply.
 
 ## Limits
 
-- `max_concurrency` counts waiting messages too, so many messages in one conversation can hold up the others.
+- `max_concurrency` counts waiting messages too, so many messages in one conversation can hold up the others, and a `cancel`.
 - It doesn't work in Hermes' proxy mode, where it can't tell an answer from a failure. With `GATEWAY_PROXY_URL` it refuses to
   start. It can't see `gateway.proxy_url` in `config.yaml`; there every request ends as `not_run`, although it may have run.
 - The agent can't send anything later, so background tasks can't report back.

@@ -6,6 +6,7 @@ connections, and no model runs while the queue is empty.
 
 - **At most one run per request**, also after a redelivery or a crash.
 - **Stale requests are dropped** once their `expires_at` has passed.
+- **A request can be cancelled**, also while the agent works on it.
 - **Separate conversations** by `conversation_id`, side by side.
 - **A model of its own** for the queue, if you want one.
 
