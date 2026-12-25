@@ -1,8 +1,6 @@
 # Alexa skill
 
-"Alexa, open Hermes" for an agent that runs the `hermes-sqs` plugin. Pick any name for it.
-
-If Alexa mishears the name, give the skill another one to listen for: `build.py --name Dorel --say hermes`.
+"Alexa, ask Hermes what's on my calendar tomorrow", for an agent that runs the [`hermes-sqs`](../README.md) plugin.
 
 ```
 Echo -> Alexa -> Lambda -> SQS queue -> plugin in the Hermes gateway
@@ -14,10 +12,12 @@ Nothing at home has to be reachable from the internet.
 
 ## How it behaves
 
+- **"Alexa, ask Hermes ..."** is the reliable way in. "Alexa, open Hermes" starts a longer conversation, but Alexa sometimes
+  answers that launching Hermes is not supported on this device, and the skill never hears about it.
 - **Quick answers** are spoken right away.
 - **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
-  find", open the skill again or ask something else, and it reads out what has come in since. It keeps an unread answer
-  for an hour. It can't start talking on its own.
+  find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
+  It can't start talking on its own.
 - **Gateway offline:** a question nobody picked up within 5 minutes is dropped, not run late.
 - **Follow-ups** are one conversation per Amazon account, on every Echo of that account.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.
@@ -27,6 +27,15 @@ me"). If a sentence isn't understood, start it with "ask".
 
 A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
 leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
+
+### Another name
+
+`--name` is what the assistant is called, `--say` is what you say to Alexa. They can differ, which helps when Alexa mishears
+the name:
+
+```sh
+python alexa/build.py --name Jarvis --say "my butler"
+```
 
 ## Set up
 
@@ -61,18 +70,19 @@ The AWS region must be one that Alexa accepts for custom skills.
    SQS_SECRET_ACCESS_KEY=<secret>
    ```
 
-4. Sign in with `ask configure` and create the skill. No AWS account needs to be linked there. Zip the *contents* of
-   `alexa/build/skill-package`, then:
+4. Sign in with `ask configure`; no AWS account needs to be linked there. Then create the skill:
 
    ```sh
-   ask smapi create-upload-url                                    # PUT the zip to the uploadUrl it prints
+   (cd alexa/build/skill-package && zip -qr ../skill.zip .)
+   ask smapi create-upload-url                 # prints an uploadUrl
+   curl -T alexa/build/skill.zip "<uploadUrl>"
    ask smapi create-skill-package --location "<uploadUrl>"
-   ask smapi list-skills-for-vendor                               # shows the skill's id
+   ask smapi list-skills-for-vendor            # after a minute, shows the skill's id
    ```
 
 5. Deploy the stack again with `SkillId=<id>` added to `--parameter-overrides`. Until then the Lambda refuses everything.
-6. Run `build.py` again with `--lambda-arn <LambdaArn>`, zip and upload as before, and update the skill. Alexa refuses an
-   endpoint that doesn't trust the skill, hence the order.
+6. Run `build.py` again with the same names and `--lambda-arn <LambdaArn>`. Delete `skill.zip`, zip and upload as in step 4,
+   and update the skill. Alexa refuses an endpoint that doesn't trust the skill, hence the order.
 
    ```sh
    ask smapi import-skill-package --skill-id <id> --location "<uploadUrl>"
@@ -82,7 +92,8 @@ The AWS region must be one that Alexa accepts for custom skills.
 If the developer sign-up form only ever says "Something went wrong", clear the tracking cookies for amazon.com: its last step
 fails when the browser sends more than about 7 KB of cookies.
 
-Leave the skill in the development stage: it then works on your own Echos and nowhere else.
+Now try "Alexa, ask Hermes what is seven times eight". Leave the skill in the development stage: it then works on your own
+Echos and nowhere else.
 
 To remove everything: delete the skill and the user's access keys, then `aws cloudformation delete-stack --stack-name hermes-sqs`.
 

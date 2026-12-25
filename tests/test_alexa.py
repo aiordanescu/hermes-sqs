@@ -100,12 +100,12 @@ def test_a_quick_answer(skill):
 
 
 def test_the_queued_request_fits_the_plugin(skill):
-    from sqs.messages import parse_request
+    from test_messages import messages  # sqs/messages.py, loaded without Hermes
     skill.handler.WAIT_SECONDS = 0.1
     before = time.time()
     skill.ask("on my calendar")
     body = skill.queued()[0]
-    parsed = parse_request(json.dumps(body), "m", "default")
+    parsed = messages.parse_request(json.dumps(body), "m", "default")
     assert parsed.problem == "" and parsed.text == "what's on my calendar" and parsed.sender == "alexa"
     assert before + 299 <= parsed.expires_at <= time.time() + 300
     assert "u1" not in body["conversation_id"]  # a hash, not Amazon's user id
@@ -269,7 +269,7 @@ def test_the_model_and_the_handler_agree(skill):
 
 def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
     build = load("build")
-    monkeypatch.setattr("sys.argv", ["build.py", "--name", "Dorel", "--say", "Hermes"])
+    monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler"])
     for name in ("handler.py", "template.yaml"):
         (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
     monkeypatch.setattr(build, "HERE", tmp_path)
@@ -277,8 +277,8 @@ def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
     package = tmp_path / "build" / "skill-package"
     model = json.loads((package / "interactionModels" / "custom" / "en-US.json").read_text())
     listing = json.loads((package / "skill.json").read_text())["manifest"]["publishingInformation"]["locales"]["en-US"]
-    assert model["interactionModel"]["languageModel"]["invocationName"] == "hermes"
-    assert listing["name"] == "Dorel" and listing["examplePhrases"][0] == "Alexa, open Hermes"
+    assert model["interactionModel"]["languageModel"]["invocationName"] == "my butler"
+    assert listing["name"] == "Jarvis" and listing["examplePhrases"][0] == "Alexa, open My Butler"
 
 
 def test_the_template_carries_the_handler():

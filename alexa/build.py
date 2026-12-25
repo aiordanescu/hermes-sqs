@@ -1,6 +1,6 @@
 """Write alexa/build/: the CloudFormation template with the Lambda code in it, and the skill package.
 
-    python alexa/build.py --name Hermes [--say "my helper"] [--lambda-arn ARN]
+    python alexa/build.py --name Hermes [--say "my butler"] [--lambda-arn ARN]
 """
 
 import argparse

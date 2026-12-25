@@ -6,7 +6,8 @@ table. The gateway only makes outbound connections, and no model runs while the 
 
 Built and tested against Hermes 1.0.8 on Python 3.14.
 
-[alexa/](alexa/README.md) uses it to talk to Hermes through an Amazon Echo.
+**Talk to Hermes through an Amazon Echo:** [alexa/](alexa/README.md) has an Alexa skill that uses this plugin, with nothing at
+home open to the internet.
 
 ## Install
 
@@ -247,4 +248,4 @@ take one to two minutes, because some of them wait for retries and visibility ti
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `alexa/` is based in part on [hermes-for-alexa](https://github.com/trexchery/hermes-for-alexa), also MIT.
