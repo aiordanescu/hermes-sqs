@@ -4,7 +4,7 @@ An Amazon SQS platform plugin for [Hermes Agent](https://github.com/NousResearch
 queue, runs each message as an agent turn and, if you want one, writes the outcome to a reply queue or a DynamoDB
 table. The gateway only makes outbound connections, and no model runs while the queue is empty.
 
-Built and tested against Hermes 1.0.8 on Python 3.14.
+Built and tested against Hermes 1.0.8 and 1.1.1 on Python 3.14.
 
 **Talk to Hermes through an Amazon Echo:** [alexa/](alexa/README.md) has an Alexa skill that uses this plugin, with nothing at
 home open to the internet.

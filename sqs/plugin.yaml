@@ -2,12 +2,13 @@ name: sqs-platform
 label: Amazon SQS
 kind: platform
 version: 0.1.0
+requires_hermes: ">=1.0.8"
 description: >
   Amazon SQS gateway adapter for Hermes Agent.
   Long-polls one request queue, runs each message as an agent turn and, when a
   reply target is set, writes exactly one outcome per request to an SQS reply
   queue or a DynamoDB table. Only outbound connections are made.
-author: hermes-sqs contributors
+author: aiordanescu
 # Installed by `hermes plugins enable`, not by a gateway start.
 python_dependencies:
   - "boto3>=1.34,<2"
