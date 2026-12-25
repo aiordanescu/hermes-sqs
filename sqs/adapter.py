@@ -69,7 +69,12 @@ PLATFORM_HINT = (
 DENY_REASON = "This request came through a queue, so nobody can approve commands."
 VOICE_PROMPT = (
     "Your answer will be read aloud. Reply in a few short, plain sentences. Do not use markdown, lists, "
-    "tables, links, code or emojis. Write numbers and units the way a person would say them.")
+    "tables, links, code or emojis. Write numbers and units the way a person would say them.\n"
+    "The person is standing there waiting, and after about six seconds the wait gets awkward, so be quick. If you "
+    "know the answer, give it right away. Otherwise take as few steps as you can: make every lookup you need in one "
+    "step, side by side. When you don't know an address, a path or a command, don't guess: look in your own config, "
+    "notes and skills first, all at once. Never search a whole disk or home folder. Answer as soon as you have "
+    "enough, without checking it twice. When they ask for real work, do it properly, however long it takes.")
 
 
 class _Turn:

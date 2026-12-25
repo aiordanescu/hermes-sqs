@@ -52,7 +52,7 @@ Settings go in the environment or in `config.yaml`. The environment wins.
 | `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | | normal AWS credentials | Keys for this plugin only |
 | `SQS_MAX_CONCURRENCY` | `max_concurrency` | `4` | Messages held at once, running or waiting (1-50) |
 | `SQS_MAX_REPLY_CHARS` | `max_reply_chars` | `60000` | Cut longer answers at a sentence end |
-| `SQS_VOICE_STYLE` | `voice_style` | `false` | Ask for short spoken answers and strip markdown |
+| `SQS_VOICE_STYLE` | `voice_style` | `false` | Ask for short spoken answers in few steps, and strip markdown |
 
 ```yaml
 platforms:

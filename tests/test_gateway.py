@@ -330,7 +330,8 @@ def test_voice_style_and_user_display_settings(aws, model, gateway):
             request_id="v-1", conversation_id="a")
     item = reply(aws, table, "v-1")
     assert (item["text"], item["truncated"]) == ("It is warm outside. See this.", True)
-    assert "read aloud" in json.dumps(model.requests[-1]["messages"])
+    prompt = json.dumps(model.requests[-1]["messages"])
+    assert "read aloud" in prompt and "as few steps as you can" in prompt
     aws.put(queue, text="[[run echo tool-output-8]]", request_id="v-2", conversation_id="a")
     text = reply(aws, table, "v-2")["text"]
     assert text.startswith("Done:") and "Let me look" not in text
