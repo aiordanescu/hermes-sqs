@@ -1,0 +1,321 @@
+"""End to end: ``hermes gateway run`` as its own process, with the plugin dropped into a temporary
+HERMES_HOME. Only the model endpoint and AWS are local stand-ins; no Hermes code is patched."""
+
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import AWS_ENV, ROOT, needs_hermes, wait_for
+
+pytestmark = needs_hermes
+
+
+class Gateway:
+    def __init__(self, home, aws, model, queue_url, config=None, **env):
+        # Not $HOME/.hermes: Hermes refuses to open that one when it notices it runs under a test.
+        self.home, self.aws, self.queue_url = home / "hermes-home", aws, queue_url
+        self.home.mkdir(parents=True)
+        shutil.copytree(ROOT / "sqs", self.home / "plugins" / "sqs", ignore=shutil.ignore_patterns("__pycache__"))
+        settings = {
+            "model": {"provider": "custom", "base_url": model.url, "api_key": "none", "default": "fake",
+                      "context_length": 200_000},
+            "plugins": {"enabled": ["sqs-platform"]},
+            "platforms": {"sqs": {"enabled": True}},
+            "terminal": {"cwd": str(home)},
+            "agent": {"api_max_retries": 1},
+        }
+        settings.update(config or {})
+        (self.home / "config.yaml").write_text(json.dumps(settings))  # JSON is YAML
+        paths = [p for p in sys.path if p and not p.startswith(str(ROOT))]
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.home), "TMPDIR": str(home),
+            "PYTHONPATH": os.pathsep.join(paths), "PYTHONUNBUFFERED": "1", **AWS_ENV,
+            "AWS_ENDPOINT_URL": aws.url, "SQS_QUEUE_URL": queue_url,
+            "SQS_ALLOWED_USERS": queue_url.rpartition("/")[2], **env}
+        self.log_path = home / "gateway.log"
+        self.process, self.socket_dirs = None, set()
+
+    def start(self, ready="Polling queue"):
+        before = self.log().count(ready)
+        with self.log_path.open("ab") as log:
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "-vv", "--force"],
+                env=self.env, cwd=self.home.parent, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        wait_for(lambda: self.log().count(ready) > before or self.process.poll() is not None
+                 or "No messaging platforms enabled" in self.log(), 60, "the gateway to start")
+        assert self.log().count(ready) > before, self.log()[-4000:]
+        pointer = self.home / "gateway.sock.path"  # Hermes puts its control socket in /tmp when the home's path is long
+        if pointer.exists():
+            self.socket_dirs.add(Path(pointer.read_text().strip()).parent)
+        return self
+
+    def stop(self, sig=signal.SIGTERM, timeout=60):
+        if self.process and self.process.poll() is None:
+            self.process.send_signal(sig)
+            self.process.wait(timeout)
+
+    def log(self):
+        return self.log_path.read_text(errors="replace") if self.log_path.exists() else ""
+
+    def plugin_log(self):
+        """What the plugin itself logs at INFO and above."""
+        return "\n".join(line for line in self.log().splitlines()
+                         if "hermes_plugins.sqs" in line and " DEBUG " not in line)
+
+    def rows(self):
+        path = next(self.home.glob("plugin-data/*/requests.db"))
+        with sqlite3.connect(path) as conn:
+            return dict(conn.execute("SELECT request_id, state FROM requests"))
+
+
+@pytest.fixture
+def model():
+    from fake_model import FakeModel
+    fake = FakeModel()
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def gateway(tmp_path_factory, aws, model):
+    """Factory: ``gateway(queue_url, **env)`` starts one; all are stopped at the end."""
+    started = []
+
+    def make(queue_url, config=None, ready="Polling queue", **env):
+        started.append(Gateway(tmp_path_factory.mktemp("gw"), aws, model, queue_url, config, **env))
+        return started[-1].start(ready)
+
+    yield make
+    for one in started:
+        try:
+            one.stop(timeout=15)
+        except subprocess.TimeoutExpired:
+            one.stop(signal.SIGKILL)
+        for path in one.socket_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def reply(aws, table, request_id, timeout=40.0):
+    return wait_for(lambda: aws.item(table, request_id), timeout, f"the reply to {request_id}")
+
+
+def test_answers_and_follow_ups(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[say The answer is 42.]]", request_id="quick", conversation_id="a", sender="tester")
+    item = reply(aws, table, "quick")
+    assert (item["status"], item["text"], item["conversation_id"], item["error"], item["truncated"]) == (
+        "ok", "The answer is 42.", "a", None, False)
+    assert item["ttl"] == item["completed_at"] + 86_400
+
+    # A follow-up in the same conversation sees the history; another conversation does not.
+    aws.put(queue, text="[[history now]]", request_id="follow", conversation_id="a")
+    assert reply(aws, table, "follow")["text"] == "say The answer is 42. | history now"
+    aws.put(queue, text="[[history alone]]", request_id="other", conversation_id="b")
+    assert reply(aws, table, "other")["text"] == "history alone"
+
+    # Slash text is only text.
+    aws.put(queue, text="/stop [[say not a command]]", request_id="slash", conversation_id="h")
+    assert reply(aws, table, "slash")["text"] == "not a command"
+    aws.put(queue, text="restart gateway", request_id="restart", conversation_id="h")
+    assert reply(aws, table, "restart")["text"].startswith("no command")
+
+    assert gw.process.poll() is None and aws.left(queue) == 0
+    assert set(gw.rows().values()) == {"done"}
+    assert "quick" in gw.plugin_log()
+    assert "[[" not in gw.plugin_log() and "The answer is 42" not in gw.plugin_log()
+
+
+def test_overlapping_requests(aws, model, gateway):
+    """Two in one conversation while a third runs in another, and one that expires while it waits. The first
+    turn is longer than the adapter's checks for a turn that Hermes dropped."""
+    queue, table = aws.queue(), aws.table()
+    gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[slow 12 first]]", request_id="o-1", conversation_id="c")
+    wait_for(lambda: "slow 12 first" in model.turns, what="the slow turn")
+    aws.put(queue, text="[[say second]]", request_id="o-2", conversation_id="c")
+    aws.put(queue, text="[[say too late]]", request_id="o-4", conversation_id="c", expires_at=time.time() + 1)
+    aws.put(queue, text="[[say elsewhere]]", request_id="o-3", conversation_id="d")
+    assert reply(aws, table, "o-3")["text"] == "elsewhere"
+    assert aws.item(table, "o-1") is None and aws.item(table, "o-2") is None
+    assert reply(aws, table, "o-1")["text"] == "first"
+    assert reply(aws, table, "o-2")["text"] == "second"
+    assert reply(aws, table, "o-4")["status"] == "expired"
+    assert sorted(model.turns) == ["say elsewhere", "say second", "slow 12 first"]
+
+
+def test_only_the_final_answer(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[run echo tool-output-7]]", request_id="tool", conversation_id="e")
+    item = reply(aws, table, "tool")
+    assert item["status"] == "ok" and item["text"].startswith("Done:") and "tool-output-7" in item["text"]
+    assert "Let me look" not in item["text"]
+
+    # Nobody can answer a question or approve a command, and neither waits for a timeout.
+    aws.put(queue, text="[[clarify x]]", request_id="clarify", conversation_id="f")
+    text = reply(aws, table, "clarify")["text"]
+    assert text.startswith("Nobody answered") and "could not be delivered" in text
+    victim = gw.home.parent / "victim"
+    victim.mkdir()
+    aws.put(queue, text=f"[[run rm -rf {victim}]]", request_id="approval", conversation_id="g")
+    item = reply(aws, table, "approval")
+    assert item["status"] == "ok" and "BLOCKED" in item["text"] and victim.exists(), item
+
+    # Hermes would take the path and the image out of the text to send them as attachments.
+    report = gw.home.parent / "report.pdf"
+    report.write_bytes(b"%PDF-1.4")
+    aws.put(queue, text=f"[[file {report}]]", request_id="file", conversation_id="k")
+    assert reply(aws, table, "file")["text"] == (
+        f"The report is at {report} and the chart is ![chart](https://example.com/a.png) here.")
+
+
+def test_a_subagent_is_waited_for_and_does_not_answer_the_request(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[delegate slow 2 child-answer]]", request_id="parent", conversation_id="a")
+    item = reply(aws, table, "parent")
+    assert "slow 2 child-answer" in model.turns
+    assert item["status"] == "ok" and item["text"].startswith("Done:") and "child-answer" in item["text"], item
+
+
+def test_the_model_fails(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[fail please]]", request_id="fails", conversation_id="i")
+    item = reply(aws, table, "fails")
+    assert (item["status"], item["text"], item["error"]["code"]) == ("error", "", "agent_failed")
+    aws.put(queue, text="[[say recovered]]", request_id="after-fail", conversation_id="i")
+    assert reply(aws, table, "after-fail")["text"] == "recovered"
+
+
+def test_expired_malformed_and_duplicate_messages_never_reach_the_model(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[say original]]", request_id="same", conversation_id="a")
+    assert reply(aws, table, "same")["text"] == "original"
+    aws.put(queue, text="[[say late]]", request_id="late", expires_at=time.time() - 5)
+    assert reply(aws, table, "late")["status"] == "expired"
+    aws.put(queue, text="[[say typo]]", request_id="typo", expiresAt=1)
+    assert reply(aws, table, "typo")["error"]["code"] == "malformed"
+    message_id = aws.put(queue, body='{"text": "[[say cut off')
+    assert reply(aws, table, message_id)["error"]["code"] == "malformed"
+    aws.put(queue, text="[[say changed]]", request_id="same", conversation_id="a")
+    wait_for(lambda: "duplicate of request same" in gw.log(), what="the duplicate to be dropped")
+    assert aws.item(table, "same")["text"] == "original"
+    assert model.turns == ["say original"]
+    wait_for(lambda: aws.left(queue) == 0, what="an empty queue")
+
+
+def test_aws_outage(aws, model, gateway):
+    """AWS goes away in the middle of a turn and comes back."""
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    aws.put(queue, text="[[slow 2 through the outage]]", request_id="outage-1", conversation_id="k")
+    wait_for(lambda: "slow 2 through the outage" in model.turns, what="the slow turn")
+    aws.fail(503, "ServiceUnavailable")
+    wait_for(lambda: "Could not deliver the reply to request outage-1" in gw.log(), 60, "a failed reply")
+    wait_for(lambda: "Receive failed (ServiceUnavailable)" in gw.log(), 60, "a failed receive")
+    aws.fail()
+    aws.put(queue, text="[[say back again]]", request_id="outage-2", conversation_id="k")
+    assert reply(aws, table, "outage-2", 90)["text"] == "back again"
+    assert reply(aws, table, "outage-1", 90)["text"] == "through the outage"
+    assert model.turns == ["slow 2 through the outage", "say back again"]
+    assert "secret-arn" not in gw.plugin_log()
+
+
+def next_reply(aws, replies, timeout=60):
+    message, = wait_for(lambda: aws.messages(replies), timeout, "a reply message")
+    record = json.loads(message["Body"])
+    assert message["MessageAttributes"]["request_id"]["StringValue"] == record["request_id"]
+    return record
+
+
+def test_crash_in_the_middle_of_a_turn(aws, model, gateway):
+    queue, replies = aws.queue(), aws.queue("replies")
+    gw = gateway(queue, SQS_REPLY_QUEUE_URL=replies)
+    aws.put(queue, text="[[say once]]", request_id="r-once")
+    assert next_reply(aws, replies)["text"] == "once"
+    aws.put(queue, text="[[slow 30 never seen]]", request_id="r-crash", conversation_id="x")
+    wait_for(lambda: "slow 30 never seen" in model.turns, what="the slow turn")
+    aws.put(queue, text="[[say waited]]", request_id="r-waiting", conversation_id="x")
+    wait_for(lambda: aws.held(queue) == 1, what="the second request to be received")
+    gw.stop(signal.SIGKILL)
+    assert gw.rows()["r-crash"] == "running" and "r-waiting" not in gw.rows()
+    aws.put(queue, text="[[say once]]", request_id="r-once")
+    aws.put(queue, text="[[slow 30 never seen]]", request_id="r-crash", conversation_id="x")
+    gw.start()
+    record = next_reply(aws, replies)
+    assert (record["request_id"], record["status"], record["error"]["code"]) == ("r-crash", "error", "interrupted")
+    wait_for(lambda: gw.log().count("Dropped a duplicate") == 2, what="both duplicates to be dropped")
+    # The one that had not started comes back from SQS after its visibility timeout and runs normally.
+    record = next_reply(aws, replies, 90)
+    assert (record["request_id"], record["text"]) == ("r-waiting", "waited")
+    assert model.turns == ["say once", "slow 30 never seen", "say waited"]
+
+
+def test_clean_stop_in_the_middle_of_a_turn(aws, model, gateway):
+    queue, replies = aws.queue(), aws.queue("replies")
+    gw = gateway(queue, SQS_REPLY_QUEUE_URL=replies,
+                 config={"agent": {"api_max_retries": 1, "restart_drain_timeout": 3}})
+    aws.put(queue, text="[[slow 100 cut short]]", request_id="r-stop", conversation_id="y")
+    wait_for(lambda: "slow 100 cut short" in model.turns, what="the slow turn")
+    aws.put(queue, text="[[say after the restart]]", request_id="r-later", conversation_id="y")
+    wait_for(lambda: aws.held(queue) == 1, what="the second request to be received")
+    aws.calls.clear()
+    gw.stop(timeout=20)
+    assert "ChangeMessageVisibility" in aws.calls  # the waiting one was handed back
+    record = next_reply(aws, replies)
+    assert (record["request_id"], record["error"]["code"]) == ("r-stop", "interrupted")
+    assert gw.rows() == {"r-stop": "done"}
+    gw.start()
+    record = next_reply(aws, replies)
+    assert (record["request_id"], record["text"]) == ("r-later", "after the restart")
+    time.sleep(5)  # would Hermes resume the stopped turn on its own?
+    assert model.turns == ["slow 100 cut short", "say after the restart"]
+    assert aws.messages(replies) == []
+
+
+def test_voice_style_and_user_display_settings(aws, model, gateway):
+    """Settings from config.yaml only. The answer stays clean when the user turned on progress, commentary,
+    reasoning and streaming."""
+    queue, table = aws.queue(), aws.table()
+    gateway(queue, SQS_QUEUE_URL="", config={
+        "platforms": {"sqs": {"enabled": True, "extra": {
+            "queue_url": queue, "reply_table": table, "voice_style": True, "max_reply_chars": 40}}},
+        "display": {"tool_progress": "all", "interim_assistant_messages": True, "show_reasoning": True,
+                    "long_running_notifications": True, "runtime_footer": {"enabled": True}},
+        "streaming": {"enabled": True}})
+    aws.put(queue, text="[[say It is **warm** outside. See [this](https://example.com/x). More text here.]]",
+            request_id="v-1", conversation_id="a")
+    item = reply(aws, table, "v-1")
+    assert (item["text"], item["truncated"]) == ("It is warm outside. See this.", True)
+    assert "read aloud" in json.dumps(model.requests[-1]["messages"])
+    aws.put(queue, text="[[run echo tool-output-8]]", request_id="v-2", conversation_id="a")
+    text = reply(aws, table, "v-2")["text"]
+    assert text.startswith("Done:") and "Let me look" not in text
+
+
+def test_one_way(aws, model, gateway):
+    queue = aws.queue()
+    gw = gateway(queue)
+    aws.calls.clear()
+    aws.put(queue, body="[[say nobody hears this]]")
+    wait_for(lambda: "say nobody hears this" in model.turns, what="the turn")
+    wait_for(lambda: set(gw.rows().values()) == {"done"}, what="the outcome")
+    assert aws.calls.count("SendMessage") == 1 and "PutItem" not in aws.calls  # the one is the test's own
+
+
+def test_proxy_mode_is_refused(aws, model, gateway):
+    queue = aws.queue()
+    aws.put(queue, body="[[say hello]]")
+    gw = gateway(queue, ready="SQS does not work in gateway proxy mode", GATEWAY_PROXY_URL="http://127.0.0.1:9")
+    assert "Polling queue" not in gw.log() and aws.left(queue) == 1

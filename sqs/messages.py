@@ -1,0 +1,124 @@
+"""The message contract: request bodies in, reply records out. No Hermes or AWS imports."""
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Optional
+
+MAX_TEXT_CHARS = 32_000
+# Keeps a reply under both the 256 KiB SQS and the 400 KB DynamoDB item limits at 4 bytes a character.
+MAX_REPLY_CHARS = 60_000
+
+FIELDS = frozenset({"text", "request_id", "conversation_id", "sender", "expires_at"})
+_ID_RE = re.compile(r"[A-Za-z0-9._@=+-]{1,128}")
+_SENDER_RE = re.compile(r"[A-Za-z0-9._@=+:/-]{1,128}")
+_SENTENCE_END_RE = re.compile(r"""[.!?…]["'”’)\]]*(?=\s|$)|[。！？]|\n""")
+
+# Fixed texts: a reply never carries exception text, which could hold paths, ARNs or message content.
+ERRORS = {
+    "malformed": "The request was not valid.",
+    "expired": "The request expired before work on it began.",
+    "agent_failed": "The agent could not complete the request.",
+    "empty_reply": "The agent finished without an answer.",
+    "interrupted": "The agent was stopped before it finished. Some of the work may have been done.",
+    "not_run": "The gateway did not run the request.",
+}
+
+
+@dataclass
+class Request:
+    request_id: str
+    conversation_id: str
+    text: str = ""
+    sender: str = ""
+    expires_at: Optional[float] = None
+    problem: str = ""  # why the message is malformed; never quotes the message
+
+    def expired(self) -> bool:
+        return self.expires_at is not None and time.time() >= self.expires_at
+
+
+def _expiry(value: Any) -> float:
+    """Epoch seconds, or ISO 8601 with a UTC offset. ValueError otherwise."""
+    if isinstance(value, str):
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            raise ValueError("no UTC offset")
+        return moment.timestamp()
+    # Milliseconds would read as a date thousands of years away, so the request would never expire.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e11:
+        raise ValueError("not epoch seconds")
+    return float(value)
+
+
+def parse_request(body: str, message_id: str, default_conversation: str) -> Request:
+    """Read one SQS body. A bad message comes back with ``problem`` set, under its own request_id when
+    that is usable and under the SQS MessageId when it is not."""
+    request = Request(message_id, default_conversation)
+
+    def bad(problem: str) -> Request:
+        request.problem = problem
+        return request
+
+    if not body.lstrip().startswith("{"):
+        request.text = body.strip()
+    else:
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return bad("body starts with { but is not valid JSON")
+        for name in ("request_id", "conversation_id"):
+            value = data.get(name)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+                return bad(f"{name} is not 1-128 characters of A-Z a-z 0-9 . _ @ = + -")
+            setattr(request, name, value)
+        # A misspelled expires_at must not turn into a request that never expires.
+        if set(data) - FIELDS:
+            return bad("unknown field")
+        if data.get("expires_at") is not None:
+            try:
+                request.expires_at = _expiry(data["expires_at"])
+            except (ValueError, OverflowError):
+                return bad("expires_at is not epoch seconds or ISO 8601 with a UTC offset")
+        sender = data.get("sender")
+        if sender is not None:
+            if not isinstance(sender, str) or not _SENDER_RE.fullmatch(sender):
+                return bad("sender is not 1-128 characters of A-Z a-z 0-9 . _ @ = + : / -")
+            request.sender = sender
+        if not isinstance(data.get("text"), str):
+            return bad("text is missing or not a string")
+        request.text = data["text"].strip()
+    if not request.text:
+        return bad("text is empty")
+    if len(request.text) > MAX_TEXT_CHARS:
+        return bad(f"text is longer than {MAX_TEXT_CHARS} characters")
+    return request
+
+
+def reply_record(request_id: str, conversation_id: str, *, text: str = "", truncated: bool = False,
+                 error: str = "") -> dict[str, Any]:
+    """The one outcome of a request. ``error`` is a key of ERRORS; ``expired`` has its own status."""
+    return {
+        "request_id": request_id,
+        "conversation_id": conversation_id,
+        "status": "ok" if not error else "expired" if error == "expired" else "error",
+        "text": text,
+        "truncated": truncated,
+        "error": {"code": error, "message": ERRORS[error]} if error else None,
+        "completed_at": int(time.time()),
+    }
+
+
+def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
+    """``(text, was it cut)``: at most ``limit`` characters, ending at a sentence, else a word."""
+    if len(text) <= limit:
+        return text, False
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text[:limit + 1]) if m.end() <= limit]
+    cut = text[:ends[-1]].rstrip() if ends else ""
+    if not cut:
+        cut = text[:limit + 1].rpartition(" ")[0].rstrip() or text[:limit]
+    return cut, True

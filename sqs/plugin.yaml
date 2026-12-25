@@ -1,0 +1,67 @@
+name: sqs-platform
+label: Amazon SQS
+kind: platform
+version: 0.1.0
+description: >
+  Amazon SQS gateway adapter for Hermes Agent.
+  Long-polls one request queue, runs each message as an agent turn and, when a
+  reply target is set, writes exactly one outcome per request to an SQS reply
+  queue or a DynamoDB table. Only outbound connections are made.
+author: hermes-sqs contributors
+# Installed by `hermes plugins enable`, not by a gateway start.
+python_dependencies:
+  - "boto3>=1.34,<2"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+requires_env:
+  - name: SQS_QUEUE_URL
+    description: "URL of the request queue"
+    prompt: "SQS request queue URL"
+    password: false
+optional_env:
+  - name: SQS_ALLOWED_USERS
+    description: "Names of the queues allowed to talk to the agent (comma-separated)"
+    prompt: "Allowed queue names"
+    password: false
+  - name: SQS_ALLOW_ALL_USERS
+    description: "Allow any configured queue (disables the allowlist)"
+    prompt: "Allow all queues? (true/false)"
+    password: false
+  - name: SQS_REPLY_QUEUE_URL
+    description: "Reply queue URL (request/reply mode; not together with SQS_REPLY_TABLE)"
+    prompt: "SQS reply queue URL (or empty)"
+    password: false
+  - name: SQS_REPLY_TABLE
+    description: "DynamoDB reply table name (request/reply mode)"
+    prompt: "DynamoDB reply table (or empty)"
+    password: false
+  - name: SQS_REPLY_TTL_SECONDS
+    description: "Lifetime of a DynamoDB reply item (default 86400)"
+    prompt: "Reply lifetime in seconds (or empty)"
+    password: false
+  - name: SQS_REGION
+    description: "AWS region (default: taken from the queue URL)"
+    prompt: "AWS region (or empty)"
+    password: false
+  - name: SQS_ACCESS_KEY_ID
+    description: "Access key for this plugin only (default: the normal AWS credential chain)"
+    prompt: "AWS access key id (or empty)"
+    password: true
+  - name: SQS_SECRET_ACCESS_KEY
+    description: "Secret key that belongs to SQS_ACCESS_KEY_ID"
+    prompt: "AWS secret access key (or empty)"
+    password: true
+  - name: SQS_MAX_CONCURRENCY
+    description: "Messages held at once, running or waiting for their conversation (default 4)"
+    prompt: "Max messages at once (or empty)"
+    password: false
+  - name: SQS_MAX_REPLY_CHARS
+    description: "Cut replies at a sentence end below this length (default and ceiling 60000)"
+    prompt: "Max reply characters (or empty)"
+    password: false
+  - name: SQS_VOICE_STYLE
+    description: "Ask for short plain spoken answers and strip markdown (true/false, default false)"
+    prompt: "Voice style? (true/false)"
+    password: false
