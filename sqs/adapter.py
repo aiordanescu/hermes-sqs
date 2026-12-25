@@ -394,6 +394,7 @@ class SqsAdapter(BasePlatformAdapter):
         event = MessageEvent(
             text=request.text, message_type=MessageType.TEXT, user_id=self._queue,
             source=self.build_source(chat_id=request.conversation_id, chat_name=self._queue, chat_type="dm",
+                                     parent_chat_id=self._queue,  # channel_overrides for the whole queue
                                      user_id=self._queue, message_id=request.request_id),
             message_id=request.request_id, channel_prompt="\n\n".join(prompts) or None,
             allow_gateway_control=False)  # "/new" or "yes" in a request is text, not a command or an approval

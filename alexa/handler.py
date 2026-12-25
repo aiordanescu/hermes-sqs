@@ -26,7 +26,7 @@ from botocore.config import Config
 logger = logging.getLogger("hermes_alexa")
 logger.setLevel(logging.INFO)
 
-WAIT_SECONDS = 5.5  # Alexa gives up after 8, and a cold start and the way back need some of that
+WAIT_SECONDS = 6.5  # Alexa gives up after 8, and a cold start and the way back need some of that
 SPARE_SECONDS = 1.5  # kept back from the Lambda's own time limit
 POLL_SECONDS = 0.2
 ONE_MOMENT_SECONDS = 2.0
@@ -63,7 +63,7 @@ ASK = "What would you like to know?"
 HELP = ("Ask me anything, for example: what's on my calendar tomorrow. If I need more time, ask me "
         "what did you find. Say stop when you are done.")
 NOT_UNDERSTOOD = "Sorry, I didn't get that. Try saying it another way."
-WORKING = "I'm still working on that. Ask me what did you find in a moment."
+WORKING = "Still thinking."
 NO_ANSWER_YET = "I still have no answer to that. The assistant may be offline."
 NOTHING_OPEN = "I have nothing waiting for you. " + ASK
 UNREACHABLE = "I can't get through right now. Please try again in a moment."

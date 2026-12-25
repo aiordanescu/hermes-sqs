@@ -15,7 +15,7 @@ Nothing at home has to be reachable from the internet.
 ## How it behaves
 
 - **Quick answers** are spoken right away.
-- **Slow answers:** Alexa waits about 8 seconds. After 5.5 the skill says it is still working. Say "what did you
+- **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find", open the skill again or ask something else, and it reads out what has come in since. It keeps an unread answer
   for an hour. It can't start talking on its own.
 - **Gateway offline:** a question nobody picked up within 5 minutes is dropped, not run late.
@@ -24,6 +24,9 @@ Nothing at home has to be reachable from the internet.
 
 Alexa passes free speech on only after a known first word, so the skill knows about 150 of them ("what", "turn", "remind
 me"). If a sentence isn't understood, start it with "ask".
+
+A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
+leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
 
 ## Set up
 

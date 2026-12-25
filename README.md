@@ -65,6 +65,24 @@ With no reply target the plugin is one-way: the agent acts and nothing is sent b
 Use the table when a caller waits for one specific answer. On a shared reply queue, one waiting caller can receive
 another one's answer.
 
+### A model of its own
+
+The queue can use another model than the rest of the gateway. Use the queue's name in `config.yaml` and restart:
+
+```yaml
+platforms:
+  sqs:
+    channel_overrides:
+      requests:
+        provider: openai-codex
+        model: gpt-6.3-astra
+agent:
+  reasoning_overrides:
+    gpt-6.3-astra: medium  # applies to this model everywhere
+```
+
+A `conversation_id` works in place of the queue's name, for that conversation only.
+
 ### AWS resources
 
 - Request queue: a standard or FIFO queue. Any visibility timeout works; the plugin sets its own (30 seconds).
