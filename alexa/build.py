@@ -1,6 +1,6 @@
 """Write alexa/build/: the CloudFormation template with the Lambda code in it, and the skill package.
 
-    python alexa/build.py --name Hermes [--lambda-arn ARN]
+    python alexa/build.py --name Hermes [--say "my helper"] [--lambda-arn ARN]
 """
 
 import argparse
@@ -29,8 +29,8 @@ def template() -> str:
     return text.replace(" " * 10 + "@handler@\n", code)
 
 
-def interaction_model(name: str) -> dict:
-    values, spoken = constants(), name.lower()
+def interaction_model(spoken: str) -> dict:
+    values, spoken = constants(), spoken.lower()
 
     def speech(intent: str, samples: list) -> dict:
         return {"name": intent, "slots": [{"name": "query", "type": "AMAZON.SearchQuery"}], "samples": samples}
@@ -42,14 +42,14 @@ def interaction_model(name: str) -> dict:
     return {"interactionModel": {"languageModel": {"invocationName": spoken, "intents": intents, "types": []}}}
 
 
-def manifest(name: str, lambda_arn: str) -> dict:
+def manifest(name: str, spoken: str, lambda_arn: str) -> dict:
     return {"manifest": {
         "manifestVersion": "1.0",
         "publishingInformation": {
             "locales": {"en-US": {
                 "name": name, "summary": f"Talk to {name}, your own Hermes Agent.",
                 "description": f"Ask {name} anything. A personal skill that stays in the development stage.",
-                "examplePhrases": [f"Alexa, open {name}", f"Alexa, ask {name} what's on my calendar tomorrow"]}},
+                "examplePhrases": [f"Alexa, open {spoken}", f"Alexa, ask {spoken} what's on my calendar tomorrow"]}},
             "isAvailableWorldwide": False, "distributionCountries": ["US"], "distributionMode": "PRIVATE",
             "category": "ORGANIZERS_AND_ASSISTANTS",
             "testingInstructions": "Personal skill, not submitted for certification."},
@@ -61,15 +61,17 @@ def manifest(name: str, lambda_arn: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--name", default="Hermes", help="what you call the assistant: Alexa, open <name>")
+    parser.add_argument("--name", default="Hermes", help="the assistant's name")
+    parser.add_argument("--say", help="what you say to open it, if Alexa mishears the name: Alexa, open <say>")
     parser.add_argument("--lambda-arn", default="", help="the stack's LambdaArn output")
     args = parser.parse_args()
+    spoken = args.say or args.name
     package = HERE / "build" / "skill-package"
     (package / "interactionModels" / "custom").mkdir(parents=True, exist_ok=True)
     (HERE / "build" / "template.yaml").write_text(template())
-    (package / "skill.json").write_text(json.dumps(manifest(args.name, args.lambda_arn), indent=2) + "\n")
+    (package / "skill.json").write_text(json.dumps(manifest(args.name, spoken, args.lambda_arn), indent=2) + "\n")
     (package / "interactionModels" / "custom" / "en-US.json").write_text(
-        json.dumps(interaction_model(args.name), indent=2) + "\n")
+        json.dumps(interaction_model(spoken), indent=2) + "\n")
     print(f"Wrote {HERE / 'build'}")
 
 

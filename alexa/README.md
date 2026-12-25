@@ -2,6 +2,8 @@
 
 "Alexa, open Hermes" for an agent that runs the `hermes-sqs` plugin. Pick any name for it.
 
+If Alexa mishears the name, give the skill another one to listen for: `build.py --name Dorel --say hermes`.
+
 ```
 Echo -> Alexa -> Lambda -> SQS queue -> plugin in the Hermes gateway
                    ^                                 |

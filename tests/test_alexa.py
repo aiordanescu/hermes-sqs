@@ -267,6 +267,20 @@ def test_the_model_and_the_handler_agree(skill):
                 assert sample != "{query}" and sample.count("{") == 1  # Alexa wants words around free speech
 
 
+def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
+    build = load("build")
+    monkeypatch.setattr("sys.argv", ["build.py", "--name", "Dorel", "--say", "Hermes"])
+    for name in ("handler.py", "template.yaml"):
+        (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
+    monkeypatch.setattr(build, "HERE", tmp_path)
+    build.main()
+    package = tmp_path / "build" / "skill-package"
+    model = json.loads((package / "interactionModels" / "custom" / "en-US.json").read_text())
+    listing = json.loads((package / "skill.json").read_text())["manifest"]["publishingInformation"]["locales"]["en-US"]
+    assert model["interactionModel"]["languageModel"]["invocationName"] == "hermes"
+    assert listing["name"] == "Dorel" and listing["examplePhrases"][0] == "Alexa, open Hermes"
+
+
 def test_the_template_carries_the_handler():
     build = load("build")
     text = build.template()
