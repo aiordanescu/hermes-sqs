@@ -1,0 +1,288 @@
+"""The Alexa Lambda against the fake AWS, and the files build.py writes. A thread plays the Hermes gateway."""
+
+import importlib.util
+import json
+import logging
+import threading
+import time
+
+import pytest
+
+from conftest import ROOT, needs_hermes
+
+SKILL = "amzn1.ask.skill.test"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"alexa_{name}", ROOT / "alexa" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Context:
+    def __init__(self, seconds=8.0):
+        self.seconds = seconds
+
+    def get_remaining_time_in_millis(self):
+        return int(self.seconds * 1000)
+
+
+class Skill:
+    def __init__(self, handler, aws, queue, table):
+        self.handler, self.aws, self.queue, self.table = handler, aws, queue, table
+
+    def request(self, kind="IntentRequest", intent=None, query=None, *, new=False, asked=None, user="u1", skill=SKILL):
+        request = {"type": kind, "requestId": "r", "locale": "en-US"}
+        if intent:
+            request["intent"] = {"name": intent, "slots": {"query": {"name": "query", "value": query}} if query else {}}
+        app = {"application": {"applicationId": skill}, "user": {"userId": user}}
+        event = {"version": "1.0", "session": {"new": new, "sessionId": "s", **app}, "context": {"System": dict(app)},
+                 "request": request}
+        if asked is not None:
+            event["session"]["attributes"] = {"asked": asked}
+        return self.handler.lambda_handler(event, Context())
+
+    def ask(self, query, intent="Say_Whats", **more):
+        return self.request(intent=intent, query=query, **more)
+
+    def queued(self):
+        return [json.loads(m["Body"]) for m in self.aws.messages(self.queue)]
+
+    def answer(self, request_id, text="Fine.", error=None):
+        self.aws.dynamodb.Table(self.table).put_item(Item={
+            "request_id": request_id, "conversation_id": "c", "status": "error" if error else "ok",
+            "text": "" if error else text, "error": {"code": error, "message": "m"} if error else None})
+
+    def pending(self):
+        items = self.aws.dynamodb.Table(self.table).scan()["Items"]
+        return [q["text"] for i in items if i["request_id"].startswith("pending:") for q in i["questions"]]
+
+    def gateway(self, reply="Fine.", delay=0.0, error=None):
+        """Answer the next message, like the plugin would."""
+        def run():
+            while not (messages := self.queued()):
+                time.sleep(0.05)
+            time.sleep(delay)
+            self.answer(messages[0]["request_id"], reply, error)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+
+@pytest.fixture
+def skill(aws, monkeypatch):
+    queue, table = aws.queue(), aws.table()
+    monkeypatch.setenv("AWS_ENDPOINT_URL", aws.url)
+    for name, value in {"SKILL_ID": SKILL, "QUEUE_URL": queue, "REPLY_TABLE": table, "ASSISTANT_NAME": "Jarvis"}.items():
+        monkeypatch.setenv(name, value)
+    handler = load("handler")
+    monkeypatch.setattr(handler, "WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(handler, "POLL_SECONDS", 0.05)
+    return Skill(handler, aws, queue, table)
+
+
+def speech(response):
+    return response["response"]["outputSpeech"]["ssml"].removeprefix("<speak>").removesuffix("</speak>")
+
+
+def is_open(response):
+    return not response["response"]["shouldEndSession"]
+
+
+def test_a_quick_answer(skill):
+    skill.gateway("You have one meeting.")
+    response = skill.ask("on my calendar", new=True)
+    assert speech(response) == "You have one meeting."
+    assert not is_open(response)  # "Alexa, ask Jarvis ..." is done with its answer
+    assert response["response"]["card"] == {"type": "Simple", "title": "Jarvis", "content": "You have one meeting."}
+    assert skill.pending() == []
+
+
+def test_the_queued_request_fits_the_plugin(skill):
+    from sqs.messages import parse_request
+    skill.handler.WAIT_SECONDS = 0.1
+    before = time.time()
+    skill.ask("on my calendar")
+    body = skill.queued()[0]
+    parsed = parse_request(json.dumps(body), "m", "default")
+    assert parsed.problem == "" and parsed.text == "what's on my calendar" and parsed.sender == "alexa"
+    assert before + 299 <= parsed.expires_at <= time.time() + 300
+    assert "u1" not in body["conversation_id"]  # a hash, not Amazon's user id
+
+
+def test_inside_an_open_session_the_microphone_stays_open(skill):
+    skill.gateway("Done.")
+    assert is_open(skill.ask("the lights off", "Say_Turn"))
+
+
+def test_a_question_back_can_be_answered_with_yes(skill):
+    skill.gateway("Shall I book it?")
+    response = skill.ask("a table", "Say_Book", new=True)
+    assert is_open(response) and response["sessionAttributes"] == {"asked": True}
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.request(intent="AMAZON.YesIntent", asked=True)
+    assert skill.queued()[0]["text"] == "yes"
+
+
+def test_no_without_a_question_ends(skill):
+    response = skill.request(intent="AMAZON.NoIntent", asked=False)
+    assert speech(response) == "Goodbye." and not is_open(response) and skill.queued() == []
+
+
+def test_a_slow_answer_is_read_out_later_and_only_once(skill):
+    late = skill.gateway("It was the cat.", delay=1.5)
+    response = skill.ask("that noise", new=True)
+    assert speech(response) == skill.handler.WORKING and is_open(response)
+    assert skill.pending() == ["what's that noise"]
+    late.join()
+    assert speech(skill.request(intent="Continue_Intent")) == "It was the cat."
+    assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
+
+
+@pytest.mark.parametrize("come_back", ["launch", "what did you find"])
+def test_a_new_session_gets_the_slow_answer(skill, come_back):
+    skill.gateway("It was the cat.", delay=1.2)
+    skill.ask("that noise", new=True)
+    time.sleep(0.6)
+    response = (skill.request("LaunchRequest", new=True) if come_back == "launch"
+                else skill.ask("did you find", "Say_What", new=True))  # Alexa may match the free-speech intent
+    assert speech(response) == "It was the cat."
+    assert skill.queued() == []
+
+
+def test_continue_waits_for_an_answer_that_is_on_its_way(skill):
+    skill.gateway("Found it.", delay=1.4)
+    skill.ask("that noise")
+    assert speech(skill.request(intent="Continue_Intent")) == "Found it."
+
+
+def test_an_older_answer_comes_with_the_next_question(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise")
+    skill.answer(skill.queued()[0]["request_id"], "The cat.")
+    skill.handler.WAIT_SECONDS = 1.0
+    skill.gateway("Sunny.")
+    assert speech(skill.ask("the weather")) == "You asked: what's that noise. The cat.\nSunny."
+    assert skill.pending() == []
+
+
+def test_one_of_two_is_ready(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise")
+    skill.ask("the weather")
+    first, second = skill.queued()
+    assert first["conversation_id"] == second["conversation_id"]
+    skill.answer(first["request_id"], "The cat.")
+    response = skill.request(intent="Continue_Intent")
+    assert speech(response) == f"You asked: what's that noise. The cat.\n{skill.handler.WORKING}"
+    assert skill.pending() == ["what's the weather"]
+
+
+def test_nobody_picked_it_up(skill, monkeypatch):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 301)
+    assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NO_ANSWER_YET
+    monkeypatch.setattr(time, "time", lambda: now + 3601)
+    assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
+
+
+@pytest.mark.parametrize("code", ["expired", "interrupted", "not_run", "empty_reply", "agent_failed", "malformed"])
+def test_failures_are_spoken_plainly(skill, code):
+    skill.gateway(error=code)
+    said = speech(skill.ask("that noise"))
+    assert said == skill.handler.FAILED.get(code, skill.handler.FAILED_OTHERWISE) and "_" not in said
+
+
+def test_users_do_not_hear_each_others_answers(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise", user="u1")
+    skill.answer(skill.queued()[0]["request_id"], "The cat.")
+    assert speech(skill.request(intent="Continue_Intent", user="u2")) == skill.handler.NOTHING_OPEN
+
+
+@pytest.mark.parametrize("skill_id", ["amzn1.ask.skill.other", None])
+def test_another_skill_is_refused(skill, skill_id):
+    response = skill.ask("that noise", skill=skill_id)
+    assert response["response"] == {} and skill.queued() == []
+
+
+def test_without_a_skill_id_everything_is_refused(skill, monkeypatch):
+    monkeypatch.setenv("SKILL_ID", "")
+    assert skill.ask("that noise", skill="")["response"] == {} and skill.queued() == []
+
+
+@pytest.mark.parametrize("intent", ["AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.HelpIntent",
+                                    "AMAZON.FallbackIntent", "AMAZON.YesIntent", "Say_What", "Unknown"])
+def test_nothing_to_ask_sends_nothing(skill, intent):
+    assert speech(skill.request(intent=intent)) and skill.queued() == []
+
+
+def test_session_end_gets_no_speech(skill):
+    assert skill.request("SessionEndedRequest")["response"] == {}
+
+
+def test_an_aws_outage_is_spoken_and_logs_no_words(skill, caplog):
+    skill.aws.fail(500, "InternalError")
+    with caplog.at_level(logging.DEBUG, logger="hermes_alexa"):
+        response = skill.ask("secretword")
+    assert speech(response) == skill.handler.UNREACHABLE
+    assert "failed: " in caplog.text and "secretword" not in caplog.text
+
+
+def test_speech_is_valid_and_short_enough(skill):
+    skill.gateway("Fish & chips <b> \x01 see https://example.com/a?b=1. " + "x&" * 5000)
+    response = skill.ask("for dinner")
+    ssml = response["response"]["outputSpeech"]["ssml"]
+    assert "Fish &amp; chips &lt;b&gt;  see a link. " in ssml and len(ssml) < 8000
+    assert "https://example.com/a?b=1" in response["response"]["card"]["content"]
+
+
+def test_one_moment_only_goes_to_amazon(skill, monkeypatch):
+    sent = []
+    monkeypatch.setattr(skill.handler, "_post", lambda *args: sent.append(args))
+    monkeypatch.setattr(skill.handler, "ONE_MOMENT_SECONDS", 0)
+    for endpoint in ("https://evil.example", "http://api.amazonalexa.com", "https://api.amazonalexa.com.evil.example", None):
+        assert skill.handler._one_moment({"apiEndpoint": endpoint, "apiAccessToken": "t"}, {"requestId": "r"}) is None
+    skill.handler._one_moment({"apiEndpoint": "https://api.eu.amazonalexa.com", "apiAccessToken": "t"},
+                              {"requestId": "r"}).join()
+    assert [args[0] for args in sent] == ["https://api.eu.amazonalexa.com/v1/directives"]
+
+
+def test_the_model_and_the_handler_agree(skill):
+    build = load("build")
+    model = build.interaction_model("Jarvis")["interactionModel"]["languageModel"]
+    assert model["invocationName"] == "jarvis"
+    names = [i["name"] for i in model["intents"]]
+    samples = [s for i in model["intents"] for s in i["samples"]]
+    assert len(set(names)) == len(names) < 250 and len(set(samples)) == len(samples)
+    for intent in model["intents"]:
+        if intent.get("slots"):
+            for sample in intent["samples"]:
+                said = sample.replace("{query}", "the thing")
+                got = skill.handler._spoken_text({"name": intent["name"], "slots": {"query": {"value": "the thing"}}})
+                assert got == ("the thing" if intent["name"] == "Ask_Anything" else said)
+                assert sample != "{query}" and sample.count("{") == 1  # Alexa wants words around free speech
+
+
+def test_the_template_carries_the_handler():
+    build = load("build")
+    text = build.template()
+    assert "@handler@" not in text and len(text.encode()) < 51_200  # CloudFormation's limit without S3
+    code = text.split("ZipFile: |\n", 1)[1].split("\n  SkillPermission:", 1)[0]
+    lines = [line[10:] for line in code.splitlines()]
+    assert "\n".join(lines).strip() == (ROOT / "alexa" / "handler.py").read_text().strip()
+
+
+@needs_hermes
+def test_through_the_real_gateway(skill, model, gateway):
+    """Alexa request -> Lambda -> queue -> plugin -> Hermes -> table -> speech."""
+    gateway(skill.queue, SQS_REPLY_TABLE=skill.table, SQS_VOICE_STYLE="true")
+    skill.handler.WAIT_SECONDS = 20
+    skill.handler.lambda_handler.__globals__["SPARE_SECONDS"] = -20
+    assert speech(skill.ask("[[say hello]]", "Say_What")) == "hello"
+
+
+from test_gateway import gateway, model  # noqa: E402,F401  the fixtures of the end-to-end test

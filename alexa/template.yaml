@@ -1,0 +1,115 @@
+# Everything the Alexa skill needs in AWS. build.py puts handler.py in at the marked place.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Alexa skill in front of a Hermes Agent that reads an SQS queue (hermes-sqs)
+
+Parameters:
+  SkillId:
+    Type: String
+    Default: ""
+    Description: The Alexa skill id. Empty until the skill exists; nothing can call the Lambda until then.
+  AssistantName:
+    Type: String
+    Default: Hermes
+    Description: Title of the card in the Alexa app
+
+Conditions:
+  HasSkill: !Not [!Equals [!Ref SkillId, ""]]
+
+Resources:
+  Requests:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-requests"
+      MessageRetentionPeriod: 3600
+      SqsManagedSseEnabled: true
+
+  Replies:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-replies"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: request_id, AttributeType: S}]
+      KeySchema: [{AttributeName: request_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  SkillLog:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-alexa"
+      RetentionInDays: 14
+
+  SkillRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: skill
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: "sqs:SendMessage", Resource: !GetAtt Requests.Arn}
+              - Effect: Allow
+                Action: ["dynamodb:BatchGetItem", "dynamodb:GetItem"]
+                Resource: !GetAtt Replies.Arn
+              # Only its own list of open questions, never an answer.
+              - Effect: Allow
+                Action: ["dynamodb:PutItem", "dynamodb:DeleteItem"]
+                Resource: !GetAtt Replies.Arn
+                Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["pending:*"]}}
+              - Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+                Resource: !GetAtt SkillLog.Arn
+
+  Skill:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-alexa"
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 1024  # more memory is also more CPU, and Alexa waits
+      Timeout: 8
+      Role: !GetAtt SkillRole.Arn
+      LoggingConfig: {LogGroup: !Ref SkillLog}
+      Environment:
+        Variables:
+          SKILL_ID: !Ref SkillId
+          QUEUE_URL: !Ref Requests
+          REPLY_TABLE: !Ref Replies
+          ASSISTANT_NAME: !Ref AssistantName
+      Code:
+        ZipFile: |
+          @handler@
+
+  SkillPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasSkill
+    Properties:
+      FunctionName: !Ref Skill
+      Action: lambda:InvokeFunction
+      Principal: alexa-appkit.amazon.com
+      EventSourceToken: !Ref SkillId
+
+  # The identity of the Hermes gateway. Make its access key by hand; a template would show it.
+  Gateway:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${AWS::StackName}-gateway"
+      Policies:
+        - PolicyName: gateway
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"]
+                Resource: !GetAtt Requests.Arn
+              - {Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt Replies.Arn}
+
+Outputs:
+  QueueUrl: {Value: !Ref Requests}
+  QueueName: {Value: !GetAtt Requests.QueueName}
+  ReplyTable: {Value: !Ref Replies}
+  LambdaArn: {Value: !GetAtt Skill.Arn}
+  GatewayUser: {Value: !Ref Gateway}

@@ -129,7 +129,8 @@ def test_answers_and_follow_ups(aws, model, gateway):
     assert reply(aws, table, "restart")["text"].startswith("no command")
 
     assert gw.process.poll() is None and aws.left(queue) == 0
-    assert set(gw.rows().values()) == {"done"}
+    # The reply is in the table a moment before the plugin notes that it was sent.
+    wait_for(lambda: set(gw.rows().values()) == {"done"}, what="the outcomes")
     assert "quick" in gw.plugin_log()
     assert "[[" not in gw.plugin_log() and "The answer is 42" not in gw.plugin_log()
 

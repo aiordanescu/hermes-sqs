@@ -6,6 +6,8 @@ table. The gateway only makes outbound connections, and no model runs while the 
 
 Built and tested against Hermes 1.0.8 on Python 3.14.
 
+[alexa/](alexa/README.md) uses it to talk to Hermes through an Amazon Echo.
+
 ## Install
 
 The plugin is the `sqs/` folder. The commands use the default Hermes home, `~/.hermes`.
@@ -224,3 +226,7 @@ uv run --python 3.14 --extra bedrock --with pytest --with pytest-xdist --with 'm
 
 These tests start real `hermes gateway run` processes in temporary homes. Only the model endpoint and AWS are fake. They
 take one to two minutes, because some of them wait for retries and visibility timeouts.
+
+## License
+
+[MIT](LICENSE)
