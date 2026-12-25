@@ -4,8 +4,9 @@ Alexa waits about 8 seconds. An answer that takes longer stays in the table, and
 question or opening the skill again reads it out. The list of open questions is kept in the same table under
 ``pending:<user>``; a request_id can't hold a colon, so the two never clash.
 
-Environment: SKILL_ID, QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME. What people say is never logged.
-Session handling and the progressive response follow hermes-for-alexa (MIT, see LICENSE).
+Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION (optional).
+What people say is never logged.
+Session handling follows hermes-for-alexa (MIT, see LICENSE).
 """
 
 import hashlib
@@ -14,10 +15,7 @@ import json
 import logging
 import os
 import re
-import threading
 import time
-import urllib.parse
-import urllib.request
 import uuid
 
 import boto3
@@ -29,7 +27,6 @@ logger.setLevel(logging.INFO)
 WAIT_SECONDS = 6.5  # Alexa gives up after 8, and a cold start and the way back need some of that
 SPARE_SECONDS = 1.5  # kept back from the Lambda's own time limit
 POLL_SECONDS = 0.2
-ONE_MOMENT_SECONDS = 2.0
 EXPIRE_SECONDS = 300  # a request nobody picked up by then is never run
 REMEMBER_SECONDS = 3600  # how long an unread answer can be asked for
 MAX_PENDING = 5
@@ -52,10 +49,13 @@ _LEADS = (
     "from", "with", "thanks")
 LEAD_INTENTS = {"Say_" + "_".join(w.replace("'", "").capitalize() for w in lead.split()): lead for lead in _LEADS}
 PLAIN_INTENT = "Ask_Anything"  # "ask ...": the first word is no part of the question
+FREE_INTENT = "Say_Anything"  # whole sentences that start with none of the words above, such as "good morning"
 CONTINUE_INTENT = "Continue_Intent"
 CONTINUE_SAMPLES = (
     "what did you find", "what did you find out", "what's the answer", "did you find anything", "are you done",
-    "are you finished", "any news", "continue", "go on", "keep going", "go ahead", "i'm listening")
+    "are you finished", "did you finish", "any news", "any update", "any updates", "any luck", "give me the answer",
+    "read me the answer", "what's the result", "tell me the answer", "continue", "go on", "keep going", "go ahead",
+    "i'm listening", "i'm ready")
 _STOP_INTENTS = {"AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NavigateHomeIntent"}
 
 ANYTHING_ELSE = "Anything else?"
@@ -77,7 +77,6 @@ FAILED_OTHERWISE = "Something went wrong with that one."
 
 _URL_RE = re.compile(r"(?:https?://|www\.)\S*[^\s.,;:!?)\]'\"]")
 _XML_BAD_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-_ALEXA_HOST_RE = re.compile(r"api(\.[a-z]+)?\.amazonalexa\.com")
 
 _config = Config(connect_timeout=1, read_timeout=2, retries={"mode": "standard", "max_attempts": 2})
 sqs = boto3.client("sqs", config=_config)  # made here, so a cold start pays for it before the clock runs
@@ -186,37 +185,16 @@ def _speak_ready(user: str, before: list, questions: list, replies: dict, *, one
     return response
 
 
-def _one_moment(system: dict, request: dict):
-    """Say "one moment" while the answer is on its way. Returns the timer, or None when Alexa gave no address."""
-    endpoint, token = system.get("apiEndpoint") or "", system.get("apiAccessToken")
-    url = urllib.parse.urlsplit(endpoint)
-    if not token or url.scheme != "https" or not _ALEXA_HOST_RE.fullmatch(url.hostname or ""):
-        return None
-    body = {"header": {"requestId": request.get("requestId")},
-            "directive": {"type": "VoicePlayer.Speak", "speech": "<speak>One moment.</speak>"}}
-    timer = threading.Timer(ONE_MOMENT_SECONDS, _post, (f"https://{url.hostname}/v1/directives", token, body))
-    timer.daemon = True
-    timer.start()
-    return timer
-
-
-def _post(url: str, token: str, body: dict) -> None:
-    try:
-        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
-            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-        urllib.request.urlopen(request, timeout=2).close()
-    except Exception as exc:  # only a courtesy; the answer comes anyway
-        logger.info("no progressive response (%s)", type(exc).__name__)
-
-
 # -- Requests -----------------------------------------------------------------
 
 
 def _spoken_text(intent: dict) -> str:
     """The words as they were said, or "" when the intent carries none."""
     name = intent.get("name")
-    value = (((intent.get("slots") or {}).get("query") or {}).get("value") or "").strip()
-    if name == PLAIN_INTENT:
+    slots = intent.get("slots") or {}
+    slot = slots.get("sentence" if name == FREE_INTENT else "query") or {}
+    value = (slot.get("value") or "").strip()
+    if name in (PLAIN_INTENT, FREE_INTENT):
         return value
     return f"{LEAD_INTENTS[name]} {value}".strip() if name in LEAD_INTENTS and value else ""
 
@@ -226,15 +204,18 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
     request, session = event["request"], event.get("session") or {}
     system = (event.get("context") or {}).get("System") or {}
     ids = {(part.get("application") or {}).get("applicationId") for part in (session, system)} - {None}
-    if not os.environ.get("SKILL_ID") or ids != {os.environ["SKILL_ID"]}:
+    ours = {one.strip() for one in os.environ.get("SKILL_ID", "").split(",")} - {""}
+    if len(ids) != 1 or not ids <= ours:
         return {"version": "1.0", "response": {}}, "rejected, not this skill"
 
     kind, intent = request["type"], request.get("intent") or {}
     name, text = intent.get("name", ""), _spoken_text(intent)
     if kind == "SessionEndedRequest":
-        return {"version": "1.0", "response": {}}, "session ended"
+        error = (request.get("error") or {}).get("type", "")
+        return {"version": "1.0", "response": {}}, f"session ended {request.get('reason', '')} {error}".strip()
     user_id = (system.get("user") or session.get("user") or {})["userId"]
-    user = "alexa-" + hashlib.sha256(user_id.encode()).hexdigest()[:16]
+    # Amazon gives the same person another id in every skill, so several names need a fixed conversation to share one.
+    user = os.environ.get("CONVERSATION") or "alexa-" + hashlib.sha256(user_id.encode()).hexdigest()[:16]
 
     if name in _STOP_INTENTS:
         return _say("Goodbye."), "stop"
@@ -261,16 +242,11 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
         return _speak_ready(user, pending, pending, replies), f"continue, {len(replies)}/{len(pending)} answered"
 
     if not text:
-        return _say(NOT_UNDERSTOOD, reprompt=ASK), "not understood"
+        return _say(NOT_UNDERSTOOD, reprompt=ASK), f"not understood ({name or kind})"
     question = _send(user, text)
-    timer = _one_moment(system, request)
-    try:
-        pending = _load_pending(user)
-        questions = [*pending, question]
-        replies = _wait(questions, [question], deadline)
-    finally:
-        if timer:
-            timer.cancel()
+    pending = _load_pending(user)
+    questions = [*pending, question]
+    replies = _wait(questions, [question], deadline)
     return (_speak_ready(user, pending, questions, replies, one_shot=bool(session.get("new"))),
             "answered" if question["id"] in replies else "still working")
 
@@ -283,5 +259,7 @@ def lambda_handler(event, context):
     except Exception as exc:  # the message could hold what was said; the type is enough to go on
         logger.error("failed: %s", type(exc).__name__)
         response, status = _say(UNREACHABLE), "failed"
-    logger.info("%s in %d ms", status, (time.monotonic() - start) * 1000)
+    app = ((event.get("context") or {}).get("System") or {}).get("application") or {}
+    logger.info("%s in %d ms (skill %s)", status, (time.monotonic() - start) * 1000,
+                str(app.get("applicationId", ""))[-4:])  # tells several names apart
     return response

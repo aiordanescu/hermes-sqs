@@ -12,8 +12,9 @@ Nothing at home has to be reachable from the internet.
 
 ## How it behaves
 
-- **"Alexa, ask Hermes ..."** is the reliable way in. "Alexa, open Hermes" starts a longer conversation, but Alexa sometimes
-  answers that launching Hermes is not supported on this device, and the skill never hears about it.
+- **Ways in:** "Alexa, open Hermes" and then your question, "Alexa, open Hermes and tell me a joke", or "Alexa, ask Hermes ...".
+  Alexa decides on its own which skill to call, and sometimes one of these works while another never reaches the skill. The
+  Lambda's log shows what arrived; the simulator can report a failure for a question that was answered.
 - **Quick answers** are spoken right away.
 - **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
@@ -23,7 +24,7 @@ Nothing at home has to be reachable from the internet.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.
 
 Alexa passes free speech on only after a known first word, so the skill knows about 150 of them ("what", "turn", "remind
-me"). If a sentence isn't understood, start it with "ask".
+me"). A catch-all takes many other sentences ("weather tomorrow"). If one isn't understood, start it with "ask".
 
 A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
 leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
@@ -38,6 +39,17 @@ it doesn't use for something else, and try them on a real Echo.
 python alexa/build.py --name Jarvis --say "my butler"
 ```
 
+Look the name up in the Alexa skill store first: a public skill with the same spoken name can get your questions, "Hermes"
+for one. Check your smart home devices and routines too: a robot vacuum with the same name wins. Alexa allows one spoken
+name per skill, so several names (`--say "my butler" jarvis`) make several skills, each with a package
+`alexa/build/skill-package-<name>`. Create them all, give the stack every id (`SkillId=<id>,<id>`), and add
+`Conversation=home` so that they share one conversation. Everyone who can use one of the skills is then in it.
+
+### Routines
+
+An unpublished skill is not in the list of skills for a routine. Use a "Customized" action instead and type
+`open the hermes skill`. The word "skill" matters: with "open hermes", Alexa may look for a device of that name.
+
 ## Set up
 
 You need an AWS account, the AWS CLI, an [Amazon developer account](https://developer.amazon.com) that uses the same Amazon
@@ -49,7 +61,7 @@ The AWS region must be one that Alexa accepts for custom skills.
    ```sh
    python alexa/build.py --name Hermes
    aws cloudformation deploy --stack-name hermes-sqs --template-file alexa/build/template.yaml \
-     --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AssistantName=Hermes
+     --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --parameter-overrides AssistantName=Hermes
    aws cloudformation describe-stacks --stack-name hermes-sqs --query 'Stacks[0].Outputs'
    ```
 

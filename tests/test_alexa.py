@@ -35,7 +35,8 @@ class Skill:
     def request(self, kind="IntentRequest", intent=None, query=None, *, new=False, asked=None, user="u1", skill=SKILL):
         request = {"type": kind, "requestId": "r", "locale": "en-US"}
         if intent:
-            request["intent"] = {"name": intent, "slots": {"query": {"name": "query", "value": query}} if query else {}}
+            slot = "sentence" if intent == "Say_Anything" else "query"
+            request["intent"] = {"name": intent, "slots": {slot: {"name": slot, "value": query}} if query else {}}
         app = {"application": {"applicationId": skill}, "user": {"userId": user}}
         event = {"version": "1.0", "session": {"new": new, "sessionId": "s", **app}, "context": {"System": dict(app)},
                  "request": request}
@@ -203,6 +204,32 @@ def test_users_do_not_hear_each_others_answers(skill):
     assert speech(skill.request(intent="Continue_Intent", user="u2")) == skill.handler.NOTHING_OPEN
 
 
+def test_several_names_share_one_conversation(skill, monkeypatch):
+    monkeypatch.setenv("SKILL_ID", f"{SKILL}, amzn1.ask.skill.second")
+    monkeypatch.setenv("CONVERSATION", "home")
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("that noise", user="u1")
+    question = skill.queued()[0]
+    assert question["conversation_id"] == "home"
+    skill.answer(question["request_id"], "The cat.")
+    heard = skill.request(intent="Continue_Intent", user="u2", skill="amzn1.ask.skill.second")
+    assert speech(heard) == "The cat."
+
+
+def test_a_sentence_without_a_known_first_word(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("good morning", "Say_Anything")
+    assert skill.queued()[0]["text"] == "good morning"
+
+
+def test_the_log_says_why_a_session_ended(skill, caplog):
+    event = {"session": {"application": {"applicationId": SKILL}}, "request": {
+        "type": "SessionEndedRequest", "reason": "ERROR", "error": {"type": "INVALID_RESPONSE", "message": "secretword"}}}
+    with caplog.at_level(logging.INFO, logger="hermes_alexa"):
+        skill.handler.lambda_handler(event, Context())
+    assert "session ended ERROR INVALID_RESPONSE" in caplog.text and "secretword" not in caplog.text
+
+
 @pytest.mark.parametrize("skill_id", ["amzn1.ask.skill.other", None])
 def test_another_skill_is_refused(skill, skill_id):
     response = skill.ask("that noise", skill=skill_id)
@@ -240,31 +267,24 @@ def test_speech_is_valid_and_short_enough(skill):
     assert "https://example.com/a?b=1" in response["response"]["card"]["content"]
 
 
-def test_one_moment_only_goes_to_amazon(skill, monkeypatch):
-    sent = []
-    monkeypatch.setattr(skill.handler, "_post", lambda *args: sent.append(args))
-    monkeypatch.setattr(skill.handler, "ONE_MOMENT_SECONDS", 0)
-    for endpoint in ("https://evil.example", "http://api.amazonalexa.com", "https://api.amazonalexa.com.evil.example", None):
-        assert skill.handler._one_moment({"apiEndpoint": endpoint, "apiAccessToken": "t"}, {"requestId": "r"}) is None
-    skill.handler._one_moment({"apiEndpoint": "https://api.eu.amazonalexa.com", "apiAccessToken": "t"},
-                              {"requestId": "r"}).join()
-    assert [args[0] for args in sent] == ["https://api.eu.amazonalexa.com/v1/directives"]
-
-
 def test_the_model_and_the_handler_agree(skill):
     build = load("build")
-    model = build.interaction_model("Jarvis")["interactionModel"]["languageModel"]
+    model = build.interaction_model("Jarvis", ["Jarvis", "My Butler"])["interactionModel"]["languageModel"]
     assert model["invocationName"] == "jarvis"
+    assert len(model["intents"]) + sum(len(i.get("slots", [])) for i in model["intents"]) <= 350  # Alexa's limit
     names = [i["name"] for i in model["intents"]]
     samples = [s for i in model["intents"] for s in i["samples"]]
     assert len(set(names)) == len(names) < 250 and len(set(samples)) == len(samples)
+    types = {}
     for intent in model["intents"]:
         if intent.get("slots"):
             for sample in intent["samples"]:
+                slot = intent["slots"][0]
+                assert types.setdefault(slot["name"], slot["type"]) == slot["type"]  # Alexa refuses two types for a name
                 said = sample.replace("{query}", "the thing")
-                got = skill.handler._spoken_text({"name": intent["name"], "slots": {"query": {"value": "the thing"}}})
-                assert got == ("the thing" if intent["name"] == "Ask_Anything" else said)
-                assert sample != "{query}" and sample.count("{") == 1  # Alexa wants words around free speech
+                got = skill.handler._spoken_text({"name": intent["name"], "slots": {slot["name"]: {"value": "the thing"}}})
+                assert got == ("the thing" if intent["name"] in ("Ask_Anything", "Say_Anything") else said)
+                assert sample != "{query}" and sample.count("{") == 1  # AMAZON.SearchQuery wants words around it
 
 
 def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
@@ -281,11 +301,23 @@ def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
     assert listing["name"] == "Jarvis" and listing["examplePhrases"][0] == "Alexa, open My Butler"
 
 
+def test_several_names_make_one_package_each(tmp_path, monkeypatch):
+    build = load("build")
+    monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler", "jarvis"])
+    for name in ("handler.py", "template.yaml"):
+        (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
+    monkeypatch.setattr(build, "HERE", tmp_path)
+    build.main()
+    for folder, spoken in (("skill-package-my-butler", "my butler"), ("skill-package-jarvis", "jarvis")):
+        path = tmp_path / "build" / folder / "interactionModels" / "custom" / "en-US.json"
+        assert json.loads(path.read_text())["interactionModel"]["languageModel"]["invocationName"] == spoken
+
+
 def test_the_template_carries_the_handler():
     build = load("build")
     text = build.template()
     assert "@handler@" not in text and len(text.encode()) < 51_200  # CloudFormation's limit without S3
-    code = text.split("ZipFile: |\n", 1)[1].split("\n  SkillPermission:", 1)[0]
+    code = text.split("ZipFile: |\n", 1)[1].split("\n  Fn::ForEach::SkillPermissions:", 1)[0]
     lines = [line[10:] for line in code.splitlines()]
     assert "\n".join(lines).strip() == (ROOT / "alexa" / "handler.py").read_text().strip()
 
