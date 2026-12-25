@@ -56,11 +56,26 @@ The AWS region must be one that Alexa accepts for custom skills.
    SQS_SECRET_ACCESS_KEY=<secret>
    ```
 
-4. Create the skill from `alexa/build/skill-package`, then deploy the stack again with `SkillId=<the skill's id>` added to
-   `--parameter-overrides`. Until then the Lambda refuses everything. Run `build.py` again with `--lambda-arn <LambdaArn>`
-   and update the skill, so that it knows its Lambda.
+4. Sign in with `ask configure` and create the skill. No AWS account needs to be linked there. Zip the *contents* of
+   `alexa/build/skill-package`, then:
 
-   This step has not been run yet. Alexa refuses an endpoint that doesn't trust the skill, hence the order.
+   ```sh
+   ask smapi create-upload-url                                    # PUT the zip to the uploadUrl it prints
+   ask smapi create-skill-package --location "<uploadUrl>"
+   ask smapi list-skills-for-vendor                               # shows the skill's id
+   ```
+
+5. Deploy the stack again with `SkillId=<id>` added to `--parameter-overrides`. Until then the Lambda refuses everything.
+6. Run `build.py` again with `--lambda-arn <LambdaArn>`, zip and upload as before, and update the skill. Alexa refuses an
+   endpoint that doesn't trust the skill, hence the order.
+
+   ```sh
+   ask smapi import-skill-package --skill-id <id> --location "<uploadUrl>"
+   ask smapi set-skill-enablement --skill-id <id> --stage development
+   ```
+
+If the developer sign-up form only ever says "Something went wrong", clear the tracking cookies for amazon.com: its last step
+fails when the browser sends more than about 7 KB of cookies.
 
 Leave the skill in the development stage: it then works on your own Echos and nowhere else.
 
