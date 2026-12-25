@@ -158,6 +158,12 @@ def test_cancel_drops_every_open_question(skill, intent, query):
     assert speech(skill.request(intent="Continue_Intent")) == skill.handler.NOTHING_OPEN
 
 
+def test_cancel_with_something_to_cancel_is_a_question(skill):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("my meeting tomorrow", "Say_Cancel")
+    assert [body["text"] for body in skill.queued()] == ["cancel my meeting tomorrow"]
+
+
 def test_stop_leaves_the_question_running(skill):
     skill.handler.WAIT_SECONDS = 0.1
     skill.ask("that noise")

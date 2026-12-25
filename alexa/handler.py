@@ -41,12 +41,12 @@ _LEADS = (
     "look up", "search", "check", "read", "explain", "compare", "summarize", "translate", "calculate", "convert",
     "turn", "set", "play", "pause", "put", "make", "create", "add", "remove", "delete", "change", "update", "move",
     "send", "write", "email", "text", "message", "call", "remind", "remind me", "schedule", "book", "order", "buy",
-    "start", "restart", "run", "open", "close", "lock", "unlock", "wake", "clean", "save", "remember", "forget",
-    "note", "let", "let's", "let me", "get", "get me", "go", "keep", "try", "use", "help", "help me", "please",
-    "i", "i'm", "i'd", "i've", "i'll", "it", "it's", "he", "she", "they", "we", "you", "that", "that's", "this",
-    "there", "there's", "the", "a", "an", "my", "your", "any", "some", "all", "no", "yes", "okay", "and", "also",
-    "but", "or", "so", "because", "not", "actually", "maybe", "then", "about", "for", "in", "on", "at", "to",
-    "from", "with", "thanks")
+    "start", "restart", "run", "open", "close", "cancel", "stop", "drop", "kill", "lock", "unlock", "wake", "clean",
+    "save", "remember", "forget", "note", "let", "let's", "let me", "get", "get me", "go", "keep", "try", "use",
+    "help", "help me", "please", "i", "i'm", "i'd", "i've", "i'll", "it", "it's", "he", "she", "they", "we", "you",
+    "that", "that's", "this", "there", "there's", "the", "a", "an", "my", "your", "any", "some", "all", "no", "yes",
+    "okay", "and", "also", "but", "or", "so", "because", "not", "actually", "maybe", "then", "about", "for", "in",
+    "on", "at", "to", "from", "with", "thanks")
 LEAD_INTENTS = {"Say_" + "_".join(w.replace("'", "").capitalize() for w in lead.split()): lead for lead in _LEADS}
 PLAIN_INTENT = "Ask_Anything"  # "ask ...": the first word is no part of the question
 FREE_INTENT = "Say_Anything"  # whole sentences that start with none of the words above, such as "good morning"
@@ -60,8 +60,8 @@ CONTINUE_SAMPLES = (
 CANCEL_INTENT = "Cancel_Question"
 CANCEL_SAMPLES = (
     "drop it", "drop that", "scratch that", "kill it", "stand down", "abort", "abort mission", "abort that",
-    "cancel the question", "cancel my question", "cancel the request", "cancel my request", "forget that question",
-    "forget my question", "forget about it", "stop working on it", "stop working on that", "stop thinking")
+    "cancel the question", "cancel that question", "forget that question", "forget about it", "stop working on it",
+    "stop working on that", "stop thinking")
 _STOP_INTENTS = {"AMAZON.StopIntent", "AMAZON.NavigateHomeIntent"}
 
 ANYTHING_ELSE = "Anything else?"
