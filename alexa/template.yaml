@@ -63,7 +63,7 @@ Resources:
               - Effect: Allow
                 Action: ["dynamodb:PutItem", "dynamodb:DeleteItem"]
                 Resource: !GetAtt Replies.Arn
-                Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["pending:*"]}}
+                Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["pending:*", "talk:*"]}}
               - Effect: Allow
                 Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
                 Resource: !GetAtt SkillLog.Arn

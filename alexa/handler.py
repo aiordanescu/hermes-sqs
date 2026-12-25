@@ -2,7 +2,7 @@
 
 Alexa waits about 8 seconds. An answer that takes longer stays in the table, and "what did you find", a new
 question or opening the skill again reads it out. The list of open questions is kept in the same table under
-``pending:<user>``; a request_id can't hold a colon, so the two never clash.
+``pending:<user>``, the current conversation under ``talk:<user>``; a request_id can't hold a colon, so they never clash.
 
 Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION (optional).
 What people say is never logged.
@@ -30,6 +30,7 @@ POLL_SECONDS = 0.2
 EXPIRE_SECONDS = 300  # a request nobody picked up by then is never run
 REMEMBER_SECONDS = 3600  # how long an unread answer can be asked for
 MAX_PENDING = 5
+FRESH_SECONDS = 600  # a question after this much silence starts a new conversation, so the old one is no baggage
 MAX_SPEECH = 7500  # Alexa's limit is 8000 with the tags
 
 # Alexa passes free speech on only after a fixed first word, and leaves that word out. One intent per first
@@ -94,21 +95,30 @@ dynamodb = boto3.resource("dynamodb", config=_config)
 # -- Queue and table ----------------------------------------------------------
 
 
+def _conversation(user: str) -> str:
+    """The id of the conversation this question belongs to: the last one, or a new one after a while of silence."""
+    table, key, now = dynamodb.Table(os.environ["REPLY_TABLE"]), "talk:" + user, int(time.time())
+    item = table.get_item(Key={"request_id": key}, ConsistentRead=True).get("Item", {})
+    current = item["conversation"] if now - int(item.get("used", 0)) < FRESH_SECONDS else f"{user}-{now:x}"
+    table.put_item(Item={"request_id": key, "conversation": current, "used": now, "ttl": now + FRESH_SECONDS})
+    return current
+
+
 def _send(user: str, text: str) -> dict:
     """Queue one question. A retry that sends it twice is harmless: the plugin runs a request_id once."""
     now = int(time.time())
-    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:200]}
+    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:200], "conversation": _conversation(user)}
     sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
-        "text": text, "request_id": question["id"], "conversation_id": user, "sender": "alexa",
+        "text": text, "request_id": question["id"], "conversation_id": question["conversation"], "sender": "alexa",
         "expires_at": now + EXPIRE_SECONDS}))
     return question
 
 
-def _cancel(user: str, questions: list) -> None:
+def _cancel(questions: list) -> None:
     """Ask the plugin to stop these. One that is over by now is left alone."""
     for question in questions:
         sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
-            "cancel": question["id"], "conversation_id": user, "sender": "alexa"}))
+            "cancel": question["id"], "conversation_id": question["conversation"], "sender": "alexa"}))
 
 
 def _replies(questions: list) -> dict:
@@ -260,7 +270,7 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
         pending = _load_pending(user)
         if not pending:
             return _say("Goodbye."), "cancel, nothing open"
-        _cancel(user, pending)
+        _cancel(pending)
         _save_pending(user, [])
         return _say(f"{DROPPED} What else?", reprompt=ASK), f"cancel, {len(pending)} dropped"
 

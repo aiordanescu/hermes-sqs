@@ -24,7 +24,8 @@ Nothing at home has to be reachable from the internet.
   agent keeps working, and the answer waits for you. Once the skill is closed, "Alexa, cancel" goes to Alexa, so open it again
   first. This needs plugin 0.3.0 or later.
 - **Gateway offline:** a question nobody picked up within 5 minutes is dropped, not run late.
-- **Follow-ups** are one conversation per Amazon account, on every Echo of that account.
+- **Follow-ups** are one conversation per Amazon account, on every Echo of that account. After 10 minutes without a question
+  (`FRESH_SECONDS` in `handler.py`) the next one starts a new conversation, so that old talk doesn't slow the agent down.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.
 
 Alexa passes free speech on only after a known first word, so the skill knows about 150 of them ("what", "turn", "remind

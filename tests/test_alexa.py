@@ -235,13 +235,25 @@ def test_users_do_not_hear_each_others_answers(skill):
     assert speech(skill.request(intent="Continue_Intent", user="u2")) == skill.handler.NOTHING_OPEN
 
 
+def test_silence_starts_a_new_conversation(skill, monkeypatch):
+    skill.handler.WAIT_SECONDS = 0.1
+    clock, now = [0], time.time()
+    monkeypatch.setattr(time, "time", lambda: now + clock[0])
+    seen = []
+    for seconds in (0, 500, 1000, 1601):  # the silence counts from the last question
+        clock[0] = seconds
+        skill.ask("that noise")
+        seen += [body["conversation_id"] for body in skill.queued()]
+    assert seen[0] == seen[1] == seen[2] != seen[3] and len(seen) == 4
+
+
 def test_several_names_share_one_conversation(skill, monkeypatch):
     monkeypatch.setenv("SKILL_ID", f"{SKILL}, amzn1.ask.skill.second")
     monkeypatch.setenv("CONVERSATION", "home")
     skill.handler.WAIT_SECONDS = 0.1
     skill.ask("that noise", user="u1")
     question = skill.queued()[0]
-    assert question["conversation_id"] == "home"
+    assert question["conversation_id"].startswith("home-")
     skill.answer(question["request_id"], "The cat.")
     heard = skill.request(intent="Continue_Intent", user="u2", skill="amzn1.ask.skill.second")
     assert speech(heard) == "The cat."
