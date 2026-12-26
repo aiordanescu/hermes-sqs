@@ -139,8 +139,11 @@ The AWS region must be one that Alexa accepts for custom skills.
    ```
 
    `/hermes-sqs/` is the stack's name.
-3. In the Alexa app, open the skill's settings and allow it to send notifications.
-4. Try it: `hermes send --to sqs:notification "Hello from Hermes."`
+3. In the Alexa app, open the skill's settings and allow it to send notifications. The skill Lambda's log then says
+   "notifications turned on in the Alexa app". Without that Amazon still accepts every message and delivers none, and
+   enabling the skill again can turn it off.
+4. Try it: `hermes send --to sqs:notification "Hello from Hermes."` "Accepted by Amazon" in the second Lambda's log doesn't
+   mean delivered: ask Alexa to read your notifications.
 
 The Lambda uses Alexa's North American endpoint for unpublished skills. Elsewhere, change `EVENTS_URL` in `notify.py`.
 

@@ -72,6 +72,8 @@ def manifest(name: str, spoken: str, lambda_arn: str, notify: bool = False) -> d
     notifications = {
         "permissions": [{"name": "alexa::devices:all:notifications:write"}],
         "events": {"publications": [{"eventName": "AMAZON.MessageAlert.Activated"}],
+                   # Tells the Lambda when somebody turns them on or off. Amazon says it nowhere else.
+                   "subscriptions": [{"eventName": "SKILL_PROACTIVE_SUBSCRIPTION_CHANGED"}],
                    **({"endpoint": {"uri": lambda_arn}} if lambda_arn else {})}} if notify else {}
     return {"manifest": {
         **notifications,

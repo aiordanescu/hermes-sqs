@@ -107,7 +107,7 @@ def lambda_handler(event, _context):
             continue
         try:
             _announce({"id": message["id"], "text": str(message["text"])})
-            logger.info("announced, %d waiting", waiting)
+            logger.info("accepted by Amazon, %d waiting", waiting)  # also when nobody turned notifications on
         except ssm.exceptions.ParameterNotFound:
             logger.info("not announced, %d waiting: no skill credentials", waiting)
         except Exception as exc:  # the message is safe in the table; the skill reads it out anyway

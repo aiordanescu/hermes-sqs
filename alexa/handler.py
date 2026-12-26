@@ -277,6 +277,9 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
     if kind == "SessionEndedRequest":
         error = (request.get("error") or {}).get("type", "")
         return {"version": "1.0", "response": {}}, f"session ended {request.get('reason', '')} {error}".strip()
+    if kind == "AlexaSkillEvent.ProactiveSubscriptionChanged":  # the only sign that notify.py reaches anybody
+        on = (request.get("body") or {}).get("subscriptions")
+        return {"version": "1.0", "response": {}}, f"notifications turned {'on' if on else 'off'} in the Alexa app"
     user_id = (system.get("user") or session.get("user") or {})["userId"]
     # Amazon gives the same person another id in every skill, so several names need a fixed conversation to share one.
     user = os.environ.get("CONVERSATION") or "alexa-" + hashlib.sha256(user_id.encode()).hexdigest()[:16]

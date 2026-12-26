@@ -474,7 +474,18 @@ def test_only_the_first_skill_may_notify():
     listing = build.manifest("Jarvis", "jarvis", "arn:x", notify=True)["manifest"]
     assert listing["permissions"] == [{"name": "alexa::devices:all:notifications:write"}]
     assert listing["events"]["publications"] == [{"eventName": "AMAZON.MessageAlert.Activated"}]
+    assert listing["events"]["subscriptions"] == [{"eventName": "SKILL_PROACTIVE_SUBSCRIPTION_CHANGED"}]
     assert "events" not in build.manifest("Jarvis", "jarvis", "arn:x")["manifest"]
+
+
+@pytest.mark.parametrize("events, state", [([{"eventName": "AMAZON.MessageAlert.Activated"}], "on"), ([], "off")])
+def test_turning_notifications_on_or_off_is_logged(skill, caplog, events, state):
+    system = {"application": {"applicationId": SKILL}, "user": {"userId": "u1"}}
+    event = {"version": "1.0", "context": {"System": system}, "request": {
+        "type": "AlexaSkillEvent.ProactiveSubscriptionChanged", "body": {"subscriptions": events}}}
+    with caplog.at_level(logging.INFO, logger="hermes_alexa"):
+        assert skill.handler.lambda_handler(event, Context())["response"] == {}
+    assert f"notifications turned {state} in the Alexa app" in caplog.text and skill.queued() == []
 
 
 def test_the_plugin_writes_what_the_second_lambda_reads(skill, notify):
