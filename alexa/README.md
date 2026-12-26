@@ -41,8 +41,9 @@ leave the gateway's default alone, see "A model of its own" in the [README](../R
 Tell the agent "let me know when the backup is done", or have a scheduled job deliver to `sqs:notification`. Then:
 
 1. The Echo signals a new notification.
-2. "Alexa, read my notifications": "You have 1 new unread message from Hermes." Amazon allows only that fixed sentence.
-3. "Alexa, open Hermes" reads out the message itself. You can go on talking about it.
+2. "Alexa, read my notifications": "You have 1 new unread message from Hermes. The backup is done." Amazon's sentence is fixed
+   and has no place for a message, so it travels in the sender's name. Long ones are cut at 256 characters.
+3. "Alexa, open Hermes" reads out the whole message, and you can go on talking about it.
 
 A message waits for a week and is read out once. Without Amazon's notifications it still waits, and you hear it the next time
 you open the skill. With the skill open, "read my messages" works too. `sqs:alert` does the same as `sqs:notification` for now.

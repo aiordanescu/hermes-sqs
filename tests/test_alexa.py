@@ -402,14 +402,14 @@ def test_a_message_is_announced_and_read_out_once(skill, notify):
     event = json.loads(body)
     assert "client_id=id-1" in form and "scope=alexa%3A%3Aproactive_events" in form
     assert url.endswith("/proactiveEvents/stages/development") and headers["Authorization"] == "Bearer t-1"
-    assert event["event"]["payload"]["messageGroup"] == {"creator": {"name": "Jarvis"}, "count": 1}
-    assert "backup" not in body  # Alexa takes no text of ours
+    assert event["event"]["payload"]["messageGroup"] == {
+        "creator": {"name": "Jarvis. The backup failed"}, "count": 1}  # Alexa adds the full stop
 
     notify.deliver(own("b", "The door is open.", "alert"))
     later = json.loads(notify.posts[-1][1])
     assert len(notify.posts) == 3  # the token is used again
-    assert later["event"]["payload"]["messageGroup"]["count"] == 2
-    assert later["referenceId"] == event["referenceId"] and later["timestamp"] > event["timestamp"]
+    assert later["event"]["payload"]["messageGroup"] == {"creator": {"name": "Jarvis. The door is open"}, "count": 1}
+    assert later["referenceId"] != event["referenceId"]  # each one is read out, none replaces another
 
     response = skill.request("LaunchRequest", new=True)
     assert speech(response) == "You have 2 messages.\nThe backup failed.\nThe door is open."
@@ -442,6 +442,14 @@ def test_long_messages_come_in_parts_and_duplicates_once(skill, notify):
     assert "a" * 3000 in first and "bbb" not in first and first.count("aaa" * 1000) == 1 and "go on" in first
     second = speech(skill.request(intent="Continue_Intent"))
     assert "b" * 3000 in second and "go on" not in second
+
+
+def test_a_notification_is_one_short_line(notify):
+    assert notify._spoken("Two disks:\n\n a is  full!") == "Jarvis. Two disks: a is full!"
+    exact = notify._spoken("b" * 248)
+    assert len(exact) == 256 and exact.endswith("b")
+    long = notify._spoken("One, two, " * 100)
+    assert 230 < len(long) <= 256 and long.endswith(("One... Open the skill for the rest", "two... Open the skill for the rest"))
 
 
 @pytest.mark.parametrize("problem", ["credentials", "amazon"])
