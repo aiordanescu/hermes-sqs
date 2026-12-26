@@ -1,8 +1,9 @@
-"""The message contract: request bodies in, reply records out. No Hermes or AWS imports."""
+"""The message contract: request bodies in, reply records and the agent's own messages out. No Hermes or AWS imports."""
 
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
@@ -15,6 +16,9 @@ FIELDS = frozenset({"text", "request_id", "conversation_id", "sender", "expires_
 _ID_RE = re.compile(r"[A-Za-z0-9._@=+-]{1,128}")
 _SENDER_RE = re.compile(r"[A-Za-z0-9._@=+:/-]{1,128}")
 _SENTENCE_END_RE = re.compile(r"""[.!?…]["'”’)\]]*(?=\s|$)|[。！？]|\n""")
+
+# What the agent sends on its own. The kind is only a label; what each one does is up to whoever reads the queue.
+KINDS = ("notification", "alert")
 
 # Fixed texts: a reply never carries exception text, which could hold paths, ARNs or message content.
 ERRORS = {
@@ -121,6 +125,11 @@ def reply_record(request_id: str, conversation_id: str, *, text: str = "", trunc
         "error": {"code": error, "message": ERRORS[error]} if error else None,
         "completed_at": int(time.time()),
     }
+
+
+def outbound_record(kind: str, text: str, truncated: bool = False) -> dict[str, Any]:
+    """A message nobody asked for on the queue: a ``notification`` can wait, an ``alert`` can't."""
+    return {"id": uuid.uuid4().hex, "kind": kind, "text": text, "truncated": truncated, "created_at": int(time.time())}
 
 
 def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:

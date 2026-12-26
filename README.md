@@ -2,7 +2,8 @@
 
 An Amazon SQS platform plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It reads one request
 queue, runs each message as an agent turn and, if you want one, writes the outcome to a reply queue or a DynamoDB
-table. The gateway only makes outbound connections, and no model runs while the queue is empty.
+table. The agent can also [send messages of its own](#messages-of-its-own) to another queue. The gateway only makes outbound
+connections, and no model runs while the queue is empty.
 
 Built on the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
 For an older Hermes use [v0.1.0](https://github.com/aiordanescu/hermes-sqs/tree/v0.1.0).
@@ -48,6 +49,7 @@ Settings go in the environment or in `config.yaml`. The environment wins.
 | `SQS_REPLY_QUEUE_URL` | `reply_queue_url` | none | Send outcomes to this queue |
 | `SQS_REPLY_TABLE` | `reply_table` | none | Or put them in this DynamoDB table (not both) |
 | `SQS_REPLY_TTL_SECONDS` | `reply_ttl_seconds` | `86400` | Lifetime of a table item |
+| `SQS_OUTBOUND_QUEUE_URL` | `outbound_queue_url` | none | Queue for [messages of its own](#messages-of-its-own) |
 | `SQS_REGION` | `region` | from the queue URL | AWS region |
 | `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | | normal AWS credentials | Keys for this plugin only |
 | `SQS_MAX_CONCURRENCY` | `max_concurrency` | `4` | Messages held at once, running or waiting (1-50) |
@@ -169,6 +171,38 @@ Only the final answer is returned. Progress notes, tool output, commentary, ques
 question or approval request is refused at once, because nobody can answer it. Attachments can't be returned; file
 paths and image links stay in the text.
 
+## Messages of its own
+
+With `SQS_OUTBOUND_QUEUE_URL` set, the agent can write to a queue without being asked something on it first. There are two
+targets, and the kind of message is all that differs:
+
+- `sqs:notification`: it can wait.
+- `sqs:alert`: it can't.
+
+They work wherever Hermes takes a delivery target: when you ask the agent to let you know, in a scheduled job, or from a script.
+A script needs neither the model nor a running gateway:
+
+```sh
+hermes send --to sqs:notification "The backup is done."
+hermes cron create --name disk --script disk-check.sh --no-agent --deliver sqs:alert "0 * * * *"
+```
+
+The message body, with `kind` also as a string message attribute:
+
+```json
+{
+  "id": "0f8f1c5e9d3b4a86a1f2c7b0d4e5f601",
+  "kind": "notification",
+  "text": "The backup is done.",
+  "truncated": false,
+  "created_at": 1798144171
+}
+```
+
+The plugin only sends. What a notification or an alert does is up to whatever reads the queue. SQS can deliver a message twice, so
+use `id` to tell. `voice_style` and `max_reply_chars` apply here too. Attachments are refused. Use a queue of its own, not
+the request or reply queue. Every new conversation's system prompt gets a short note that the two targets exist.
+
 ## What is guaranteed
 
 - **At most one run per `request_id`.** The plugin records the id in a local SQLite file right before the first model call and
@@ -210,7 +244,8 @@ up in the log, at the first reply.
 - `max_concurrency` counts waiting messages too, so many messages in one conversation can hold up the others, and a `cancel`.
 - It doesn't work in Hermes' proxy mode, where it can't tell an answer from a failure. With `GATEWAY_PROXY_URL` it refuses to
   start. It can't see `gateway.proxy_url` in `config.yaml`; there every request ends as `not_run`, although it may have run.
-- The agent can't send anything later, so background tasks can't report back.
+- A request has one answer and nothing after it. Background tasks can't report back to it; for later news, use
+  [a message of its own](#messages-of-its-own).
 - Hermes waits for subagents within the turn, unless you turned on `display.interim_assistant_messages` for everything. Then
   turn it off for this platform, or the answer is only "I started a subagent":
 
@@ -231,7 +266,8 @@ as it does for every platform.
 
 `requests.db` holds an answer only until it is delivered.
 
-The gateway's AWS identity needs this and nothing more. Keep the statement for your reply target and drop the other:
+The gateway's AWS identity needs this and nothing more. Keep the statement for your reply target and drop the other. The last
+one is also for the outbound queue; list both queues if you use both:
 
 ```json
 {
@@ -261,7 +297,8 @@ Queues or tables encrypted with your own KMS key also need `kms:Decrypt` and `km
 ## Example: an Alexa skill
 
 [alexa/](alexa/README.md) is one complete use of the plugin: ask Hermes something through an Amazon Echo and hear the answer.
-It has the skill, its Lambda, the AWS template and a setup guide. The plugin doesn't need it. If you build your own caller
+The agent can also leave you a message there, with an Alexa
+notification. It has the skill, its Lambdas, the AWS template and a setup guide. The plugin doesn't need it. If you build your own caller
 that waits for its answer, it shows how.
 
 ## Tests

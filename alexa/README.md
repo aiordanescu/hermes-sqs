@@ -6,6 +6,8 @@
 Echo -> Alexa -> Lambda -> SQS queue -> plugin in the Hermes gateway
                    ^                                 |
                    +-------- DynamoDB table <--------+
+
+Hermes -> outbound queue -> second Lambda -> DynamoDB table, and Alexa's notifications
 ```
 
 Nothing at home has to be reachable from the internet.
@@ -18,7 +20,7 @@ Nothing at home has to be reachable from the internet.
 - **Quick answers** are spoken right away.
 - **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
-  It can't start talking on its own.
+  It can't start talking on its own, but it can [leave you a message](#messages-from-the-agent).
 - **Taking too long?** After "Still thinking", say "cancel", "never mind", "drop it", "scratch that", "stand down" or "abort
   mission". The agent stops, and you can ask something else. What it already did stays done. "Stop" only closes the skill: the
   agent keeps working, and the answer waits for you. Once the skill is closed, "Alexa, cancel" goes to Alexa, so open it again
@@ -33,6 +35,18 @@ me"). A catch-all takes many other sentences ("weather tomorrow"). If one isn't 
 
 A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
 leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
+
+### Messages from the agent
+
+Tell the agent "let me know when the backup is done", or have a scheduled job deliver to `sqs:notification`. Then:
+
+1. The Echo signals a new notification.
+2. "Alexa, read my notifications": "You have 1 new unread message from Hermes." Amazon allows only that fixed sentence.
+3. "Alexa, open Hermes" reads out the message itself. You can go on talking about it.
+
+A message waits for a week and is read out once. Without Amazon's notifications it still waits, and you hear it the next time
+you open the skill. With the skill open, "read my messages" works too. `sqs:alert` does the same as `sqs:notification` for now.
+This needs plugin 0.4.0 or later and the extra steps under [Notifications](#notifications).
 
 ### Another name
 
@@ -70,7 +84,8 @@ The AWS region must be one that Alexa accepts for custom skills.
    aws cloudformation describe-stacks --stack-name hermes-sqs --query 'Stacks[0].Outputs'
    ```
 
-2. Make an access key for the gateway's own user. It can only read this queue and write this table:
+2. Make an access key for the gateway's own user. It can only read the request queue, send to the
+   outbound queue and write the table:
 
    ```sh
    aws iam create-access-key --user-name hermes-sqs-gateway
@@ -82,6 +97,7 @@ The AWS region must be one that Alexa accepts for custom skills.
    SQS_QUEUE_URL=<QueueUrl>
    SQS_ALLOWED_USERS=<QueueName>
    SQS_REPLY_TABLE=<ReplyTable>
+   SQS_OUTBOUND_QUEUE_URL=<OutboundQueueUrl>
    SQS_VOICE_STYLE=true
    SQS_MAX_REPLY_CHARS=3000
    SQS_ACCESS_KEY_ID=<key id>
@@ -107,15 +123,36 @@ The AWS region must be one that Alexa accepts for custom skills.
    ask smapi set-skill-enablement --skill-id <id> --stage development
    ```
 
+### Notifications
+
+1. Add `--notify` to both `build.py` runs, or run it again with your names and `--lambda-arn`, and update the skill as in step 6.
+   With several names, the first one sends the notifications.
+2. Give the second Lambda the skill's client id and secret, so that it can sign in to Alexa. This keeps them off the screen and
+   out of your shell history:
+
+   ```sh
+   (umask 077; ask smapi get-skill-credentials --skill-id <id> \
+     | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["skillMessagingCredentials"]))' > client.json)
+   aws ssm put-parameter --type SecureString --name /hermes-sqs/skill-client --value file://client.json
+   rm client.json
+   ```
+
+   `/hermes-sqs/` is the stack's name.
+3. In the Alexa app, open the skill's settings and allow it to send notifications.
+4. Try it: `hermes send --to sqs:notification "Hello from Hermes."`
+
+The Lambda uses Alexa's North American endpoint for unpublished skills. Elsewhere, change `EVENTS_URL` in `notify.py`.
+
 If the developer sign-up form only ever says "Something went wrong", clear the tracking cookies for amazon.com: its last step
 fails when the browser sends more than about 7 KB of cookies.
 
 Now try "Alexa, ask Hermes what is seven times eight". Leave the skill in the development stage: it then works on your own
 Echos and nowhere else.
 
-To remove everything: delete the skill and the user's access keys, then `aws cloudformation delete-stack --stack-name hermes-sqs`.
+To remove everything: delete the skill and the user's access keys, then `aws cloudformation delete-stack --stack-name hermes-sqs`
+and `aws ssm delete-parameter --name /hermes-sqs/skill-client`.
 
 ## Privacy
 
 What you say, and the answers, pass through Amazon. They are in the queue until the gateway takes them, and in the table for
-a day. The Lambda's log has outcomes and timings only. The skill's id is checked on every request.
+a day. The agent's own messages stay in the table until you have heard them, for a week at most. The Lambda's log has outcomes and timings only. The skill's id is checked on every request.

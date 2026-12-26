@@ -1,6 +1,7 @@
 """Write alexa/build/: the CloudFormation template with the Lambda code in it, and the skill package.
 
     python alexa/build.py --name Hermes [--say "my butler" "mission control"] [--lambda-arn ARN]
+        [--notify]
 
 Alexa allows one spoken name per skill, so several names make several skill packages.
 """
@@ -39,8 +40,10 @@ def constants() -> dict:
 
 def template() -> str:
     text = (HERE / "template.yaml").read_text()
-    code = textwrap.indent((HERE / "handler.py").read_text(), " " * 10)
-    return text.replace(" " * 10 + "@handler@\n", code)
+    for name in ("handler", "notify"):
+        code = textwrap.indent((HERE / f"{name}.py").read_text(), " " * 10)
+        text = text.replace(" " * 10 + f"@{name}@\n", code)
+    return text
 
 
 def interaction_model(spoken: str, others: list | tuple = ()) -> dict:
@@ -64,8 +67,14 @@ def interaction_model(spoken: str, others: list | tuple = ()) -> dict:
         {"name": "Free_Speech", "values": [{"name": {"value": one}} for one in FREE_SPEECH]}]}}}
 
 
-def manifest(name: str, spoken: str, lambda_arn: str) -> dict:
+def manifest(name: str, spoken: str, lambda_arn: str, notify: bool = False) -> dict:
+    """``notify`` lets the skill send Alexa notifications, once somebody turns them on for it in the Alexa app."""
+    notifications = {
+        "permissions": [{"name": "alexa::devices:all:notifications:write"}],
+        "events": {"publications": [{"eventName": "AMAZON.MessageAlert.Activated"}],
+                   **({"endpoint": {"uri": lambda_arn}} if lambda_arn else {})}} if notify else {}
     return {"manifest": {
+        **notifications,
         "manifestVersion": "1.0",
         "publishingInformation": {
             "locales": {"en-US": {
@@ -89,13 +98,16 @@ def main() -> None:
     parser.add_argument("--name", default="Hermes", help="the assistant's name")
     parser.add_argument("--say", nargs="+", help="what you say to open it, if not the name; several make one skill each")
     parser.add_argument("--lambda-arn", default="", help="the stack's LambdaArn output")
+    parser.add_argument("--notify", action="store_true",
+                        help="Alexa notifications for the agent's own messages, by the first skill")
     args = parser.parse_args()
     says = args.say or [args.name]
     for spoken in says:
         several = len(says) > 1
         package = HERE / "build" / ("skill-package" + ("-" + re.sub(r"\W+", "-", spoken.lower()) if several else ""))
         (package / "interactionModels" / "custom").mkdir(parents=True, exist_ok=True)
-        listing = manifest(spoken.title() if several else args.name, spoken, args.lambda_arn)
+        listing = manifest(spoken.title() if several else args.name, spoken, args.lambda_arn,
+                           notify=args.notify and spoken == says[0])
         (package / "skill.json").write_text(json.dumps(listing, indent=2) + "\n")
         (package / "interactionModels" / "custom" / "en-US.json").write_text(
             json.dumps(interaction_model(spoken, says), indent=2) + "\n")

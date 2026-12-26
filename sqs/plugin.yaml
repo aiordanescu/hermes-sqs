@@ -1,13 +1,14 @@
 name: sqs-platform
 label: Amazon SQS
 kind: platform
-version: 0.3.1
+version: 0.4.0
 requires_hermes: ">=1.1.0"
 description: >
   Amazon SQS gateway adapter for Hermes Agent.
   Long-polls one request queue, runs each message as an agent turn and, when a
   reply target is set, writes exactly one outcome per request to an SQS reply
-  queue or a DynamoDB table. Only outbound connections are made.
+  queue or a DynamoDB table. The agent can also send messages of its own, tagged
+  notification or alert, to a third queue. Only outbound connections are made.
 author: aiordanescu
 # Installed by `hermes plugins enable`, not by a gateway start.
 python_dependencies:
@@ -41,6 +42,10 @@ optional_env:
   - name: SQS_REPLY_TTL_SECONDS
     description: "Lifetime of a DynamoDB reply item (default 86400)"
     prompt: "Reply lifetime in seconds (or empty)"
+    password: false
+  - name: SQS_OUTBOUND_QUEUE_URL
+    description: "Queue for messages the agent sends on its own, to sqs:notification or sqs:alert"
+    prompt: "SQS outbound queue URL (or empty)"
     password: false
   - name: SQS_REGION
     description: "AWS region (default: taken from the queue URL)"

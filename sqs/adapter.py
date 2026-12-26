@@ -1,8 +1,8 @@
-"""Amazon SQS platform: long-poll one request queue in, one outcome per request out.
+"""Amazon SQS platform: long-poll one request queue in, one outcome per request out, and messages of the agent's own.
 
 config.yaml ``platforms.sqs.extra`` (each key also as an env var, which wins): ``queue_url`` (required),
 ``reply_queue_url`` or ``reply_table``, ``reply_ttl_seconds``, ``region``, ``max_concurrency``,
-``max_reply_chars``, ``voice_style``. Credentials come from the normal AWS chain, or from
+``max_reply_chars``, ``voice_style``, ``outbound_queue_url``. Credentials come from the normal AWS chain, or from
 SQS_ACCESS_KEY_ID / SQS_SECRET_ACCESS_KEY. SQS_ALLOWED_USERS lists queue names.
 Identity: whoever may write to the queue may talk to the agent. ``user_id`` and ``chat_id`` are the queue
 name and ``thread_id`` is the conversation; the ``sender`` field is an unverified label and grants nothing.
@@ -12,6 +12,9 @@ SQLite right before the first model call -> delete from SQS -> run -> record the
 it. After the claim it never runs again, so a crash can lose a turn but not repeat one; the next start reports
 such a request as ``interrupted``. A request that Hermes turned away before the claim goes back to SQS.
 A cancel message claims a request that has not begun, so it never will, and sends ``/stop`` to one that has.
+
+The other way round: what Hermes sends to ``sqs:notification`` or ``sqs:alert``, from a chat, a scheduled job or
+``hermes send``, goes to the outbound queue. It needs no request and no running gateway.
 """
 
 import asyncio
@@ -40,10 +43,12 @@ from hermes_sdk import HookContext, Plugin, Services, turn as turn_hooks
 from hermes_sdk.hooks import BlockTurn, TurnEnded, TurnInput, TurnReply
 from hermes_sdk.platform import (
     ApprovalCard, Authorized, ChatInfo, Dispatch, Inbound, Media, Outbound, Platform, PlatformDashboard,
-    PlatformSettings, PlatformTraits, Receipt, ReportFailure)
+    PlatformSettings, PlatformTraits, Receipt, ReportFailure, SendPolicy)
+from hermes_sdk.surface import PromptSession
 
 from .messages import (
-    MAX_REPLY_CHARS, Request, cut_at_sentence, parse_request, reply_record, strip_markdown, with_attachments)
+    KINDS, MAX_REPLY_CHARS, Request, cut_at_sentence, outbound_record, parse_request, reply_record, strip_markdown,
+    with_attachments)
 from .store import RequestStore
 
 logger = logging.getLogger(__name__)
@@ -65,7 +70,13 @@ _MISSING_CODES = frozenset({
 PLATFORM_HINT = (
     "You are answering a request that arrived through an Amazon SQS queue. Only your final answer is returned, "
     "once, as text without attachments. Nobody can answer a question or approve a command during this turn, and "
-    "you cannot send anything later, so wait for background work, finish now and say plainly what you could not do.")
+    "background work cannot report back here, so wait for it, finish now and say plainly what you could not do.")
+OUTBOUND_PROMPT = (
+    "You can send the user a message of your own through Amazon SQS. The target `sqs:notification` is for what can "
+    "wait: they hear that there is something and fetch it when they like. The target `sqs:alert` is only for what "
+    "can't wait, because it may interrupt them. Use one like any other target: run "
+    "`{hermes} send --to sqs:notification \"text\"`, or make it the delivery target of a scheduled job. Send plain text, "
+    "without attachments, that makes sense on its own later. Send one only when the user or a job asks for it.")
 DENY_REASON = "This request came through a queue, so nobody can approve commands."
 VOICE_PROMPT = (
     "Your answer will be read aloud. Reply in a few short, plain sentences. Do not use markdown, lists, "
@@ -177,6 +188,77 @@ def _number(value: Any, key: str, low: int, high: int) -> int:
     return number
 
 
+def _region(services: Services, settings: PlatformSettings, url: str) -> str:
+    match = _REGION_RE.match(url)
+    return str(_setting(services, settings, "region")).strip() or (match[1] if match else "")
+
+
+def _keys(services: Services) -> dict[str, str]:
+    if key_id := (services.secrets.get("SQS_ACCESS_KEY_ID") or "").strip():
+        return {"aws_access_key_id": key_id,
+                "aws_secret_access_key": (services.secrets.get("SQS_SECRET_ACCESS_KEY") or "").strip()}
+    return {}
+
+
+def _voice(services: Services, settings: PlatformSettings) -> bool:
+    return str(_setting(services, settings, "voice_style")).strip().lower() in _TRUTHY
+
+
+def _outbound_url(services: Services, settings: PlatformSettings) -> str:
+    return str(_setting(services, settings, "outbound_queue_url")).strip()
+
+
+# -- Messages of the agent's own ----------------------------------------------
+
+
+def _parse_target(ref: str) -> Optional[tuple[str, Optional[str]]]:
+    kind = ref.strip().lower()
+    return (kind, None) if kind in KINDS else None
+
+
+async def _send_outbound(services: Services, message: Outbound, settings: PlatformSettings) -> Receipt:
+    """Put one message on the outbound queue. Also runs without a gateway, for example for ``hermes send``."""
+    def refuse(why: str) -> Receipt:
+        return Receipt(success=False, permanent=True, error=why)
+
+    url = _outbound_url(services, settings)
+    if message.chat_id not in KINDS:
+        return refuse("SQS has two targets for a new message: sqs:notification and sqs:alert")
+    if not url:
+        return refuse("SQS_OUTBOUND_QUEUE_URL is not set")
+    if url == _queue_url(services, settings):  # the agent would answer itself
+        return refuse("The outbound queue must not be the request queue")
+    if message.payload is not None:
+        return refuse("SQS messages have no attachments")
+    text = strip_markdown(message.text) if _voice(services, settings) else message.text.strip()
+    text = _UNSENDABLE_RE.sub("\ufffd", text)
+    if not text:
+        return refuse("The message is empty")
+    try:
+        limit = _number(_setting(services, settings, "max_reply_chars", MAX_REPLY_CHARS), "max_reply_chars", 1,
+                        MAX_REPLY_CHARS)
+    except (TypeError, ValueError) as exc:
+        return refuse(f"Bad SQS setting: {exc}")
+    record = outbound_record(message.chat_id, *cut_at_sentence(text, limit))
+    fifo = {"MessageGroupId": record["kind"], "MessageDeduplicationId": record["id"]}
+
+    def put() -> None:
+        session = boto3.session.Session(region_name=_region(services, settings, url) or None, **_keys(services))
+        config = Config(connect_timeout=5, read_timeout=10, retries={"mode": "standard", "max_attempts": 3})
+        session.client("sqs", config=config).send_message(
+            QueueUrl=url, MessageBody=json.dumps(record, ensure_ascii=False),
+            MessageAttributes={"kind": {"DataType": "String", "StringValue": record["kind"]}},
+            **(fifo if url.endswith(".fifo") else {}))
+
+    try:
+        await asyncio.to_thread(put)
+    except Exception as exc:
+        logger.warning("[sqs] Could not send %s %s (%s)", record["kind"], record["id"], _error_code(exc))
+        return Receipt(success=False, error=f"Cannot send to SQS queue {_queue_name(url)}: {_error_code(exc)}")
+    logger.info("[sqs] Sent %s %s (%d characters)", record["kind"], record["id"], len(record["text"]))
+    return Receipt(success=True, message_id=record["id"])
+
+
 class SqsTransport:
     """SQS long poll in; SQS message or DynamoDB item out."""
 
@@ -199,18 +281,14 @@ class SqsTransport:
         def text(key: str) -> str:
             return str(_setting(services, settings, key)).strip()
 
-        self._services = services
+        self._services, self._settings = services, settings
         self._queue_url = text("queue_url")
         self._queue = _queue_name(self._queue_url)
         self._reply_queue_url = text("reply_queue_url")
         self._reply_table = text("reply_table")
-        match = _REGION_RE.match(self._queue_url)
-        self._region = text("region") or (match[1] if match else "")
-        self._voice = text("voice_style").lower() in _TRUTHY
-        self._keys = {}
-        if key_id := (services.secrets.get("SQS_ACCESS_KEY_ID") or "").strip():
-            self._keys = {"aws_access_key_id": key_id,
-                          "aws_secret_access_key": (services.secrets.get("SQS_SECRET_ACCESS_KEY") or "").strip()}
+        self._region = _region(services, settings, self._queue_url)
+        self._voice = _voice(services, settings)
+        self._keys = _keys(services)
         self._config_error = ""
 
         def number(key: str, default: int, low: int, high: int) -> int:
@@ -228,6 +306,8 @@ class SqsTransport:
             self._config_error = "Set SQS_REPLY_QUEUE_URL or SQS_REPLY_TABLE, not both"
         elif self._reply_queue_url == self._queue_url:
             self._config_error = "The reply queue must not be the request queue"
+        elif (outbound := _outbound_url(services, settings)) and outbound in (self._queue_url, self._reply_queue_url):
+            self._config_error = "The outbound queue must be a queue of its own"
         self._store = RequestStore(services.data_dir)
         self._sqs = self._dynamodb = None
         self._dispatch: Optional[Dispatch] = None
@@ -551,6 +631,8 @@ class SqsTransport:
     async def send(self, message: Outbound) -> Receipt:
         """Keep the final answer of an open request; refuse everything else. Interim text must be refused,
         not swallowed: Hermes skips the final reply when it believes the same text was already delivered."""
+        if message.chat_id != self._queue and message.chat_id in KINDS:  # from a scheduled job
+            return await _send_outbound(self._services, message, self._settings)
         turn = _TURNS.get((self._queue, message.thread_id or "")) if message.chat_id == self._queue else None
         if turn is not None and isinstance(message.payload, ApprovalCard):
             task = asyncio.create_task(self._deny(turn.request.conversation_id))
@@ -731,6 +813,17 @@ def _turn_ended(ctx: HookContext, event: TurnEnded) -> None:
         turn.signal()
 
 
+def _outbound_prompt(_session: PromptSession, services: Services) -> str:
+    try:
+        settings = services.settings.platform("sqs")
+    except (RuntimeError, ValueError):
+        return ""
+    return OUTBOUND_PROMPT.format(hermes=services.cli_prefix) if _outbound_url(services, settings) else ""
+
+
+plugin.system_prompt_section("sqs-outbound", _outbound_prompt)
+
+
 def _available() -> bool:
     return BOTO3_AVAILABLE
 
@@ -751,6 +844,8 @@ def _seed(services: Services) -> dict[str, object]:
 plugin.platform(Platform(
     name="sqs", label="Amazon SQS", available=_available, create=SqsTransport, configured=_configured, seed=_seed,
     credential=_queue_url,  # two profiles never read the same queue
+    standalone_send=_send_outbound, parse_target=_parse_target,
+    send_policy=SendPolicy(all_sends=True, max_length=MAX_REPLY_CHARS),
     cards=True,  # only to answer approval prompts at once; see SqsTransport.send
     allowed_users_env="SQS_ALLOWED_USERS", allow_all_env="SQS_ALLOW_ALL_USERS",
     required_env=("SQS_QUEUE_URL",), install_hint="pip install boto3",

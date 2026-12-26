@@ -3,6 +3,7 @@
 Alexa waits about 8 seconds. An answer that takes longer stays in the table, and "what did you find", a new
 question or opening the skill again reads it out. The list of open questions is kept in the same table under
 ``pending:<user>``, the current conversation under ``talk:<user>``; a request_id can't hold a colon, so they never clash.
+Messages the agent sent on its own wait under ``inbox:all``, where notify.py puts them. Opening the skill reads them out.
 
 Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION (optional).
 What people say is never logged.
@@ -30,6 +31,9 @@ POLL_SECONDS = 0.2
 EXPIRE_SECONDS = 300  # a request nobody picked up by then is never run
 REMEMBER_SECONDS = 3600  # how long an unread answer can be asked for
 MAX_PENDING = 5
+INBOX = "inbox:all"
+MAX_INBOX_SPEECH = 5000  # what is longer comes in parts
+MAX_TOLD = 2000  # how much of a message goes along with the next question
 FRESH_SECONDS = 600  # a question after this much silence starts a new conversation, so the old one is no baggage
 MAX_SPEECH = 7500  # Alexa's limit is 8000 with the tags
 
@@ -56,7 +60,9 @@ CONTINUE_SAMPLES = (
     "what did you find", "what did you find out", "what's the answer", "did you find anything", "are you done",
     "are you finished", "did you finish", "any news", "any update", "any updates", "any luck", "give me the answer",
     "read me the answer", "what's the result", "tell me the answer", "continue", "go on", "keep going", "go ahead",
-    "i'm listening", "i'm ready")
+    "i'm listening", "i'm ready", "read my messages", "read my message", "read the message", "any messages",
+    "any messages for me", "what's the message", "what's my message", "read my notifications", "any notifications",
+    "next message")
 # Alexa has "cancel", "never mind" and "forget it" herself (AMAZON.CancelIntent). These are ours.
 CANCEL_INTENT = "Cancel_Question"
 CANCEL_SAMPLES = (
@@ -104,10 +110,13 @@ def _conversation(user: str) -> str:
     return current
 
 
-def _send(user: str, text: str) -> dict:
-    """Queue one question. A retry that sends it twice is harmless: the plugin runs a request_id once."""
+def _send(user: str, text: str, told: str = "") -> dict:
+    """Queue one question. A retry that sends it twice is harmless: the plugin runs a request_id once.
+    ``told`` is what the skill just read out from the inbox: another conversation wrote it, so this one needs it."""
     now = int(time.time())
     question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:200], "conversation": _conversation(user)}
+    if told:
+        text += f"\n\n(Right before this, they heard this message, sent by you earlier: {told})"
     sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
         "text": text, "request_id": question["id"], "conversation_id": question["conversation"], "sender": "alexa",
         "expires_at": now + EXPIRE_SECONDS}))
@@ -155,6 +164,32 @@ def _save_pending(user: str, questions: list) -> None:
         table.delete_item(Key={"request_id": key})
 
 
+def _take_messages() -> str:
+    """The waiting messages as speech, or "". They count as heard from here on; Alexa never says whether they were."""
+    table = dynamodb.Table(os.environ["REPLY_TABLE"])
+    waiting = table.get_item(Key={"request_id": INBOX}, ConsistentRead=True).get("Item", {}).get("messages", [])
+    parts, size, taken, seen = [], 0, 0, set()
+    for message in waiting:
+        if message["id"] not in seen:  # SQS can deliver one twice
+            if parts and size + len(message["text"]) > MAX_INBOX_SPEECH:
+                break
+            seen.add(message["id"])
+            parts.append(message["text"])
+            size += len(message["text"])
+        taken += 1
+    if not parts:
+        return ""
+    try:  # new ones only ever go to the end of the list
+        table.update_item(
+            Key={"request_id": INBOX}, UpdateExpression="REMOVE " + ", ".join(f"messages[{i}]" for i in range(taken)),
+            ConditionExpression="messages[0].id = :first", ExpressionAttributeValues={":first": waiting[0]["id"]})
+    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+        return ""  # another Echo is reading them out right now
+    intro = "You have a message." if len(parts) == 1 else f"You have {len(parts)} messages."
+    more = "\nThere are more. Say: go on." if taken < len(waiting) else ""
+    return "\n".join([intro, *parts]) + more
+
+
 # -- Speech -------------------------------------------------------------------
 
 
@@ -186,8 +221,9 @@ def _answer_text(reply: dict) -> str:
     return FAILED.get((reply.get("error") or {}).get("code", ""), FAILED_OTHERWISE)
 
 
-def _speak_ready(user: str, before: list, questions: list, replies: dict, *, one_shot: bool = False) -> dict:
-    """Speak every answer that is in, remember the questions that have none yet."""
+def _speak_ready(user: str, before: list, questions: list, replies: dict, *, one_shot: bool = False,
+                 messages: str = "") -> dict:
+    """Speak every answer that is in, then ``messages``, and remember the questions that have no answer yet."""
     ready = [q for q in questions if q["id"] in replies]
     waiting = [q for q in questions if q["id"] not in replies]
     if waiting != before:
@@ -198,15 +234,17 @@ def _speak_ready(user: str, before: list, questions: list, replies: dict, *, one
         # Say which question it belongs to when it is not plainly the last one.
         parts.append(answer if len(questions) == 1 or question is questions[-1]
                      else f"You asked: {question['text']}. {answer}")
-    answers = "\n".join(parts)
+    answers = "\n".join([*parts, messages] if messages else parts)
+    attributes = {"told": messages[:MAX_TOLD]} if messages else {}
     if waiting:
         late = time.time() - int(waiting[-1]["asked"]) > EXPIRE_SECONDS
         status = NO_ANSWER_YET if late else WORKING
-        return _say(f"{answers}\n{status}" if answers else status, reprompt=ANYTHING_ELSE, card=answers)
+        return {**_say(f"{answers}\n{status}" if answers else status, reprompt=ANYTHING_ELSE, card=answers),
+                "sessionAttributes": attributes}
     response = _say(answers, card=answers,
                     reprompt="" if one_shot and not answers.rstrip().endswith("?") else ANYTHING_ELSE)
     # "No" then answers the question; otherwise it means there is nothing else.
-    response["sessionAttributes"] = {"asked": answers.rstrip().endswith("?")}
+    response["sessionAttributes"] = {"asked": answers.rstrip().endswith("?"), **attributes}
     return response
 
 
@@ -253,18 +291,20 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
 
     if kind == "LaunchRequest":
         pending = _load_pending(user)
-        replies = _replies(pending)
-        if replies:
-            return _speak_ready(user, pending, pending, replies), "launch, answered"
+        replies, messages = _replies(pending), _take_messages()
+        if replies or messages:
+            return (_speak_ready(user, pending, pending, replies, messages=messages),
+                    f"launch, {len(replies)} answered{', messages' if messages else ''}")
         hello = f"I'm still working on your last question. {ASK}" if pending else f"Hi. {ASK}"
         return _say(hello, reprompt=ASK), "launch"
 
     if name == CONTINUE_INTENT or text.lower().rstrip("?. ") in CONTINUE_SAMPLES:
-        pending = _load_pending(user)
-        if not pending:
+        pending, messages = _load_pending(user), _take_messages()
+        if not pending and not messages:
             return _say(NOTHING_OPEN, reprompt=ASK), "continue, nothing open"
-        replies = _wait(pending, pending, deadline)
-        return _speak_ready(user, pending, pending, replies), f"continue, {len(replies)}/{len(pending)} answered"
+        replies = _replies(pending) if messages else _wait(pending, pending, deadline)
+        return (_speak_ready(user, pending, pending, replies, messages=messages),
+                f"continue, {len(replies)}/{len(pending)} answered{', messages' if messages else ''}")
 
     if name in (CANCEL_INTENT, "AMAZON.CancelIntent") or text.lower().rstrip(". ") in CANCEL_SAMPLES:
         pending = _load_pending(user)
@@ -276,7 +316,7 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
 
     if not text:
         return _say(NOT_UNDERSTOOD, reprompt=ASK), f"not understood ({name or kind})"
-    question = _send(user, text)
+    question = _send(user, text, str((session.get("attributes") or {}).get("told", "")))
     pending = _load_pending(user)
     questions = [*pending, question]
     replies = _wait(questions, [question], deadline)

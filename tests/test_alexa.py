@@ -32,7 +32,8 @@ class Skill:
     def __init__(self, handler, aws, queue, table):
         self.handler, self.aws, self.queue, self.table = handler, aws, queue, table
 
-    def request(self, kind="IntentRequest", intent=None, query=None, *, new=False, asked=None, user="u1", skill=SKILL):
+    def request(self, kind="IntentRequest", intent=None, query=None, *, new=False, asked=None, user="u1", skill=SKILL,
+                attributes=None):
         request = {"type": kind, "requestId": "r", "locale": "en-US"}
         if intent:
             slot = "sentence" if intent == "Say_Anything" else "query"
@@ -42,6 +43,8 @@ class Skill:
                  "request": request}
         if asked is not None:
             event["session"]["attributes"] = {"asked": asked}
+        if attributes is not None:  # Alexa sends back what the last response had
+            event["session"]["attributes"] = attributes
         return self.handler.lambda_handler(event, Context())
 
     def ask(self, query, intent="Say_Whats", **more):
@@ -333,7 +336,7 @@ def test_the_model_and_the_handler_agree(skill):
 def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
     build = load("build")
     monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler"])
-    for name in ("handler.py", "template.yaml"):
+    for name in ("handler.py", "notify.py", "template.yaml"):
         (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
     monkeypatch.setattr(build, "HERE", tmp_path)
     build.main()
@@ -347,7 +350,7 @@ def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
 def test_several_names_make_one_package_each(tmp_path, monkeypatch):
     build = load("build")
     monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler", "jarvis"])
-    for name in ("handler.py", "template.yaml"):
+    for name in ("handler.py", "notify.py", "template.yaml"):
         (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
     monkeypatch.setattr(build, "HERE", tmp_path)
     build.main()
@@ -360,9 +363,116 @@ def test_the_template_carries_the_handler():
     build = load("build")
     text = build.template()
     assert "@handler@" not in text and len(text.encode()) < 51_200  # CloudFormation's limit without S3
-    code = text.split("ZipFile: |\n", 1)[1].split("\n  Fn::ForEach::SkillPermissions:", 1)[0]
-    lines = [line[10:] for line in code.splitlines()]
-    assert "\n".join(lines).strip() == (ROOT / "alexa" / "handler.py").read_text().strip()
+    for name, after in (("handler", "Fn::ForEach::SkillPermissions:"), ("notify", "NotifySource:")):
+        assert f"@{name}@" not in text
+        code = text.split("ZipFile: |\n")[1 if name == "handler" else 2].split(f"\n  {after}", 1)[0]
+        lines = [line[10:] for line in code.splitlines()]
+        assert "\n".join(lines).strip() == (ROOT / "alexa" / f"{name}.py").read_text().strip()
+
+
+@pytest.fixture
+def notify(skill, monkeypatch):
+    """The second Lambda, with Amazon's two web addresses replaced. ``posts`` has what it sent there."""
+    monkeypatch.setenv("CLIENT_PARAMETER", "/test/skill-client")
+    module, posts = load("notify"), []
+
+    def post(url, body, headers):
+        posts.append((url, body.decode(), headers))
+        if module.fail:
+            raise module.fail
+        return b'{"access_token": "t-1", "expires_in": 3600}' if url == module.TOKEN_URL else b""
+
+    module.fail, module.posts = None, posts
+    monkeypatch.setattr(module, "_post", post)
+    module.ssm.put_parameter(Name="/test/skill-client", Type="SecureString", Overwrite=True,
+                             Value='{"clientId": "id-1", "clientSecret": "s-1"}')
+    module.deliver = lambda *bodies: module.lambda_handler(
+        {"Records": [{"messageId": f"m-{i}", "body": body if isinstance(body, str) else json.dumps(body)}
+                     for i, body in enumerate(bodies)]}, None)
+    return module
+
+
+def own(id_, text, kind="notification"):
+    return {"id": id_, "kind": kind, "text": text, "truncated": False, "created_at": 1_798_000_000}
+
+
+def test_a_message_is_announced_and_read_out_once(skill, notify):
+    assert notify.deliver(own("a", "The backup failed.")) == {"batchItemFailures": []}
+    (token_url, form, _), (url, body, headers) = notify.posts
+    event = json.loads(body)
+    assert "client_id=id-1" in form and "scope=alexa%3A%3Aproactive_events" in form
+    assert url.endswith("/proactiveEvents/stages/development") and headers["Authorization"] == "Bearer t-1"
+    assert event["event"]["payload"]["messageGroup"] == {"creator": {"name": "Jarvis"}, "count": 1}
+    assert "backup" not in body  # Alexa takes no text of ours
+
+    notify.deliver(own("b", "The door is open.", "alert"))
+    later = json.loads(notify.posts[-1][1])
+    assert len(notify.posts) == 3  # the token is used again
+    assert later["event"]["payload"]["messageGroup"]["count"] == 2
+    assert later["referenceId"] == event["referenceId"] and later["timestamp"] > event["timestamp"]
+
+    response = skill.request("LaunchRequest", new=True)
+    assert speech(response) == "You have 2 messages.\nThe backup failed.\nThe door is open."
+    assert is_open(response) and "door" in response["response"]["card"]["content"]
+    assert speech(skill.request("LaunchRequest", new=True)).startswith("Hi.")
+
+    # The agent learns what the next question is about.
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("why", attributes=response["sessionAttributes"])
+    assert "The door is open." in skill.queued()[0]["text"]
+
+
+def test_messages_come_after_answers_and_on_request(skill, notify):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask("on my calendar")
+    notify.deliver(own("a", "Shall I restart it?"))
+    response = skill.request("LaunchRequest", new=True)
+    assert speech(response) == "You have a message.\nShall I restart it?\nStill thinking."
+    skill.answer(skill.queued()[0]["request_id"], "Nothing.")
+    notify.deliver(own("b", "Shall I go on?"))
+    response = skill.request(intent="Continue_Intent")
+    assert speech(response) == "Nothing.\nYou have a message.\nShall I go on?"
+    skill.request(intent="AMAZON.YesIntent", attributes=response["sessionAttributes"])
+    assert skill.queued()[0]["text"].startswith("yes\n\n(") and skill.pending()
+
+
+def test_long_messages_come_in_parts_and_duplicates_once(skill, notify):
+    notify.deliver(own("a", "a" * 3000), own("a", "a" * 3000), own("b", "b" * 3000), "not json", own("c", " "))
+    first = speech(skill.request("LaunchRequest", new=True))
+    assert "a" * 3000 in first and "bbb" not in first and first.count("aaa" * 1000) == 1 and "go on" in first
+    second = speech(skill.request(intent="Continue_Intent"))
+    assert "b" * 3000 in second and "go on" not in second
+
+
+@pytest.mark.parametrize("problem", ["credentials", "amazon"])
+def test_a_message_waits_when_it_cannot_be_announced(skill, notify, problem, caplog):
+    if problem == "credentials":
+        notify.ssm.delete_parameter(Name="/test/skill-client")
+    else:
+        notify.fail = OSError("secret")
+    assert notify.deliver(own("a", "Hello there.")) == {"batchItemFailures": []}
+    assert "secret" not in caplog.text and "Hello there" not in caplog.text
+    assert "Hello there." in speech(skill.request("LaunchRequest", new=True))
+
+
+def test_a_message_that_cannot_be_kept_comes_again(skill, notify, aws):
+    aws.fail(400, "AccessDeniedException", only="UpdateItem")
+    assert notify.deliver(own("a", "Hello.")) == {"batchItemFailures": [{"itemIdentifier": "m-0"}]}
+    assert notify.posts == []
+
+
+def test_only_the_first_skill_may_notify():
+    build = load("build")
+    listing = build.manifest("Jarvis", "jarvis", "arn:x", notify=True)["manifest"]
+    assert listing["permissions"] == [{"name": "alexa::devices:all:notifications:write"}]
+    assert listing["events"]["publications"] == [{"eventName": "AMAZON.MessageAlert.Activated"}]
+    assert "events" not in build.manifest("Jarvis", "jarvis", "arn:x")["manifest"]
+
+
+def test_the_plugin_writes_what_the_second_lambda_reads(skill, notify):
+    from test_messages import messages
+    notify.deliver(messages.outbound_record("alert", "From the plugin."))
+    assert "From the plugin." in speech(skill.request("LaunchRequest", new=True))
 
 
 @needs_hermes

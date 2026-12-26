@@ -85,7 +85,9 @@ def finished(adapter, request_id, text="hello"):
 
 @pytest.mark.parametrize("extra", [
     {"queue_url": ""}, {"max_concurrency": 0}, {"max_reply_chars": 60_001}, {"reply_ttl_seconds": "soon"},
-    {"reply_queue_url": "http://127.0.0.1/1/b", "reply_table": "t"}, {"reply_queue_url": "http://127.0.0.1/1/a"}])
+    {"reply_queue_url": "http://127.0.0.1/1/b", "reply_table": "t"}, {"reply_queue_url": "http://127.0.0.1/1/a"},
+    {"outbound_queue_url": "http://127.0.0.1/1/a"},
+    {"reply_queue_url": "http://127.0.0.1/1/b", "outbound_queue_url": "http://127.0.0.1/1/b"}])
 def test_bad_settings_are_fatal(make, extra):
     adapter, host = make(**{"queue_url": "http://127.0.0.1/1/a", **extra}), Host()
     assert asyncio.run(host.connect(adapter)) is False
@@ -548,3 +550,67 @@ def test_a_fifo_request_queue(aws, make):
         assert aws.left(url) == 0
         await adapter.disconnect()
     asyncio.run(run())
+
+
+def outbound(make, message, secrets=None, **extra):
+    """Send one message the way Hermes does without a gateway."""
+    from hermes_sdk.platform import PlatformSettings
+    from sqs import adapter
+    services = SimpleNamespace(secrets=secrets or {})
+    return asyncio.run(adapter._send_outbound(services, message, PlatformSettings(enabled=True, extra=extra)))
+
+
+@pytest.mark.parametrize("kind", ["notification", "alert"])
+def test_a_message_of_its_own(aws, make, kind):
+    from hermes_sdk.platform import Outbound
+    queue = aws.queue("outbound")
+    receipt = outbound(make, Outbound(kind, " The **backup** failed. "), outbound_queue_url=queue)
+    message, = aws.messages(queue)
+    body = json.loads(message["Body"])
+    assert receipt.success and receipt.message_id == body["id"]
+    assert message["MessageAttributes"]["kind"]["StringValue"] == kind
+    assert abs(body.pop("created_at") - time.time()) < 5
+    assert body == {"id": receipt.message_id, "kind": kind, "text": "The **backup** failed.", "truncated": False}
+
+
+def test_a_message_of_its_own_is_cut_and_spoken_like_an_answer(aws, make):
+    from hermes_sdk.platform import Outbound
+    queue = aws.queue("outbound")
+    outbound(make, Outbound("notification", "It is **warm**. And more."), outbound_queue_url=queue, voice_style=True,
+             max_reply_chars=15)
+    body = json.loads(aws.messages(queue)[0]["Body"])
+    assert (body["text"], body["truncated"]) == ("It is warm.", True)
+
+
+def test_messages_that_cannot_be_sent(aws, make):
+    from hermes_sdk.platform import Media, Outbound
+    queue = aws.queue("outbound")
+    for message, extra in (
+            (Outbound("notification", "hi"), {}),
+            (Outbound("notification", "hi"), {"queue_url": queue, "outbound_queue_url": queue}),
+            (Outbound("notification", "hi"), {"outbound_queue_url": queue, "max_reply_chars": "lots"}),
+            (Outbound("notification", "  "), {"outbound_queue_url": queue}),
+            (Outbound("requests", "hi"), {"outbound_queue_url": queue}),
+            (Outbound("alert", "", payload=Media("image", "/a.png")), {"outbound_queue_url": queue})):
+        receipt = outbound(make, message, **extra)
+        assert (receipt.success, receipt.permanent) == (False, True) and receipt.error
+    assert aws.messages(queue) == []
+    aws.fail(400, "AccessDenied", only="SendMessage")
+    receipt = outbound(make, Outbound("alert", "hi"), outbound_queue_url=queue)
+    assert (receipt.success, receipt.permanent) == (False, False)
+    assert "AccessDenied" in receipt.error and "secret-arn" not in receipt.error
+
+
+def test_the_connected_transport_sends_them_too(aws, make):
+    from hermes_sdk.platform import Outbound
+    queue = aws.queue("outbound")
+    adapter = make(aws.queue(), outbound_queue_url=queue)
+    assert asyncio.run(adapter.send(Outbound("alert", "The door is open."))).success
+    assert json.loads(aws.messages(queue)[0]["Body"])["kind"] == "alert"
+    assert not asyncio.run(adapter.send(Outbound("elsewhere", "hi"))).success
+
+
+def test_targets():
+    from sqs import adapter
+    assert adapter._parse_target(" Alert ") == ("alert", None) and adapter._parse_target("notification")
+    assert adapter._parse_target("requests") is None

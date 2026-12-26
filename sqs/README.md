@@ -9,6 +9,8 @@ connections, and no model runs while the queue is empty.
 - **A request can be cancelled**, also while the agent works on it.
 - **Separate conversations** by `conversation_id`, side by side.
 - **A model of its own** for the queue, if you want one.
+- **Messages from the agent**, too: what it sends to `sqs:notification` or `sqs:alert`, in a chat or from a scheduled job, goes to
+  a queue of your choice (`SQS_OUTBOUND_QUEUE_URL`).
 
 ## Set up
 

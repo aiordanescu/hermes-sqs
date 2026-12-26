@@ -335,6 +335,7 @@ def test_voice_style_and_user_display_settings(aws, model, gateway):
     aws.put(queue, text="[[run echo tool-output-8]]", request_id="v-2", conversation_id="a")
     text = reply(aws, table, "v-2")["text"]
     assert text.startswith("Done:") and "Let me look" not in text
+    assert "sqs:notification" not in prompt  # there is no outbound queue
 
 
 @pytest.mark.parametrize("whole_queue", [True, False])
@@ -356,6 +357,41 @@ def test_one_way(aws, model, gateway):
     wait_for(lambda: "say nobody hears this" in model.turns, what="the turn")
     wait_for(lambda: set(gw.rows().values()) == {"done"}, what="the outcome")
     assert aws.calls.count("SendMessage") == 1 and "PutItem" not in aws.calls  # the one is the test's own
+
+
+def test_messages_of_its_own(aws, model, gateway):
+    """From the command line, from a scheduled job, and the agent knows how."""
+    queue, table, outbound = aws.queue(), aws.table(), aws.queue("outbound")
+    gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_OUTBOUND_QUEUE_URL=outbound)
+
+    def hermes(*args):
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=gw.env, cwd=gw.home.parent,
+                              capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout + done.stderr
+
+    def sent():
+        return [(body["kind"], body["text"]) for body in (json.loads(m["Body"]) for m in aws.messages(outbound))]
+
+    code, output = hermes("send", "--to", "sqs:notification", "The backup is done.")
+    assert code == 0 and sent() == [("notification", "The backup is done.")], output
+    code, output = hermes("send", "--to", "sqs:somewhere", "Hello?")
+    assert code != 0 and sent() == [], output
+
+    script = gw.home / "scripts" / "door.sh"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text("echo The door is open.\n")
+    code, output = hermes("cron", "create", "--name", "door", "--script", "door.sh", "--no-agent",
+                          "--deliver", "sqs:alert", "0 0 1 1 *")
+    assert code == 0, output
+    jobs = json.loads((gw.home / "cron" / "jobs.json").read_text())
+    code, output = hermes("cron", "run", (jobs["jobs"] if isinstance(jobs, dict) else jobs)[0]["id"])
+    assert code == 0, output
+    kind, text = wait_for(sent, 30, "the scheduled message")[0]
+    assert kind == "alert" and "The door is open." in text
+
+    aws.put(queue, text="[[say hello]]", request_id="o-1", conversation_id="a")
+    assert reply(aws, table, "o-1")["text"] == "hello"
+    assert "send --to sqs:notification" in json.dumps(model.requests[-1]["messages"])
 
 
 def test_proxy_mode_is_refused(aws, model, gateway):

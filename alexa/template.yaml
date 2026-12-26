@@ -1,4 +1,4 @@
-# Everything the Alexa skill needs in AWS. build.py puts handler.py in at the marked place.
+# Everything the Alexa skill needs in AWS. build.py puts handler.py and notify.py in at the marked places.
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::LanguageExtensions  # for the loop over the skill ids
 Description: Alexa skill in front of a Hermes Agent that reads an SQS queue (hermes-sqs)
@@ -27,6 +27,15 @@ Resources:
     Properties:
       QueueName: !Sub "${AWS::StackName}-requests"
       MessageRetentionPeriod: 3600
+      SqsManagedSseEnabled: true
+
+  # What the agent sends on its own.
+  Messages:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-messages"
+      MessageRetentionPeriod: 86400
+      VisibilityTimeout: 120
       SqsManagedSseEnabled: true
 
   Replies:
@@ -64,6 +73,10 @@ Resources:
                 Action: ["dynamodb:PutItem", "dynamodb:DeleteItem"]
                 Resource: !GetAtt Replies.Arn
                 Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["pending:*", "talk:*"]}}
+              - Effect: Allow  # takes messages it read out from the inbox
+                Action: "dynamodb:UpdateItem"
+                Resource: !GetAtt Replies.Arn
+                Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["inbox:*"]}}
               - Effect: Allow
                 Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
                 Resource: !GetAtt SkillLog.Arn
@@ -102,6 +115,64 @@ Resources:
           Principal: alexa-appkit.amazon.com
           EventSourceToken: !Ref Id
 
+  NotifyLog:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-notify"
+      RetentionInDays: 14
+
+  NotifyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: notify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+                Resource: !GetAtt Messages.Arn
+              - Effect: Allow
+                Action: "dynamodb:UpdateItem"
+                Resource: !GetAtt Replies.Arn
+                Condition: {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["inbox:*"]}}
+              - Effect: Allow
+                Action: "ssm:GetParameter"
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/skill-client"
+              - Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+                Resource: !GetAtt NotifyLog.Arn
+
+  Notify:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-notify"
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 256
+      Timeout: 20
+      Role: !GetAtt NotifyRole.Arn
+      LoggingConfig: {LogGroup: !Ref NotifyLog}
+      Environment:
+        Variables:
+          REPLY_TABLE: !Ref Replies
+          ASSISTANT_NAME: !Ref AssistantName
+          CLIENT_PARAMETER: !Sub "/${AWS::StackName}/skill-client"  # made by hand; a template can't make a SecureString
+      Code:
+        ZipFile: |
+          @notify@
+
+  NotifySource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt Messages.Arn
+      FunctionName: !Ref Notify
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
   # The identity of the Hermes gateway. Make its access key by hand; a template would show it.
   Gateway:
     Type: AWS::IAM::User
@@ -116,10 +187,12 @@ Resources:
                 Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"]
                 Resource: !GetAtt Requests.Arn
               - {Effect: Allow, Action: "dynamodb:PutItem", Resource: !GetAtt Replies.Arn}
+              - {Effect: Allow, Action: "sqs:SendMessage", Resource: !GetAtt Messages.Arn}
 
 Outputs:
   QueueUrl: {Value: !Ref Requests}
   QueueName: {Value: !GetAtt Requests.QueueName}
   ReplyTable: {Value: !Ref Replies}
+  OutboundQueueUrl: {Value: !Ref Messages}
   LambdaArn: {Value: !GetAtt Skill.Arn}
   GatewayUser: {Value: !Ref Gateway}
