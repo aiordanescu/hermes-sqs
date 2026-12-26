@@ -62,6 +62,7 @@ CONTINUE_SAMPLES = (
     "read me the answer", "what's the result", "tell me the answer", "continue", "go on", "keep going", "go ahead",
     "i'm listening", "i'm ready", "read my messages", "read my message", "read the message", "any messages",
     "any messages for me", "what's the message", "what's my message", "read my notifications", "any notifications",
+    "do i have any messages", "do i have any new messages", "do i have any notifications", "do i have messages",
     "next message")
 # Alexa has "cancel", "never mind" and "forget it" herself (AMAZON.CancelIntent). These are ours.
 CANCEL_INTENT = "Cancel_Question"
