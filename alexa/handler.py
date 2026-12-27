@@ -34,12 +34,8 @@ EXPIRE_SECONDS = 300  # a request nobody picked up by then is never run
 REMEMBER_SECONDS = 3600  # how long an unread answer can be asked for
 MAX_PENDING = 5
 APL = "Alexa.Presentation.APL"
-IDLE_MINUTES = int(os.environ.get("IDLE_MINUTES", "10"))
-SCREEN_SECONDS = 120
+IDLE_MINUTES = max(1, min(60, int(os.environ.get("IDLE_MINUTES", "10"))))
 SCREEN_DELAY_MS = 1500
-SCREEN_WAIT = 2.0
-MAX_CHECKS = 36
-CHECK_LATER = "This is taking longer. Ask me what did you find to check again."
 EMPTY = {"version": "1.0", "response": {}}
 INBOX = "inbox:all"
 MAX_INBOX_SPEECH = 5000  # what is longer comes in parts
@@ -112,20 +108,20 @@ dynamodb = boto3.resource("dynamodb", config=_config)
 # -- Queue and table ----------------------------------------------------------
 
 
-def _conversation(user: str) -> str:
+def _conversation(user: str, followup: str) -> str:
     """The id of the conversation this question belongs to: the last one, or a new one after a while of silence."""
     table, key, now = dynamodb.Table(os.environ["REPLY_TABLE"]), "talk:" + user, int(time.time())
     item = table.get_item(Key={"request_id": key}, ConsistentRead=True).get("Item", {})
-    current = item["conversation"] if now - int(item.get("used", 0)) < FRESH_SECONDS else f"{user}-{now:x}"
+    current = item["conversation"] if now - int(item.get("used", 0)) < FRESH_SECONDS else followup or f"{user}-{now:x}"
     table.put_item(Item={"request_id": key, "conversation": current, "used": now, "ttl": now + FRESH_SECONDS})
     return current
 
 
-def _send(user: str, text: str, told: str = "") -> dict:
+def _send(user: str, text: str, told: str = "", followup: str = "") -> dict:
     """Queue one question. A retry that sends it twice is harmless: the plugin runs a request_id once.
     ``told`` is what the skill just read out from the inbox: another conversation wrote it, so this one needs it."""
     now = int(time.time())
-    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:1000], "conversation": _conversation(user)}
+    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:1000], "conversation": _conversation(user, followup)}
     if told:
         text += f"\n\n(Right before this, they heard this message, sent by you earlier: {told})"
     sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
@@ -174,8 +170,11 @@ class Pending:
 
     def load(self):
         item = self.table.get_item(Key={"request_id": self.key}, ConsistentRead=True).get("Item", {})
-        self.questions = [q for q in item.get("questions", []) if time.time() - int(q["asked"]) < REMEMBER_SECONDS]
         self.screen = item.get("screen", {})
+        now = time.time()
+        active = self.screen.get("target") if now < self.screen.get("until", 0) else None
+        self.questions = [q for q in item.get("questions", [])
+                          if q["id"] == active or now - int(q["asked"]) < REMEMBER_SECONDS]
         self.revision = item.get("revision")
 
     def save(self, questions, screen=None):
@@ -266,6 +265,10 @@ def _answer_text(reply: dict) -> str:
     return FAILED.get((reply.get("error") or {}).get("code", ""), FAILED_OTHERWISE)
 
 
+def _expired(reply):
+    return reply.get("status") == "expired" or (reply.get("error") or {}).get("code") == "expired"
+
+
 def _screen_answer(text, reply):
     """One listening window after a successful answer, without a spoken reminder on silence."""
     completed = reply.get("status") == "ok" and bool(_XML_BAD_RE.sub("", str(reply.get("text") or "")).strip())
@@ -275,7 +278,7 @@ def _screen_answer(text, reply):
 def _speak_ready(state, owner, turns, questions, replies, *, one_shot=False,
                  messages: str = "") -> dict:
     """Speak every answer that is in, then ``messages``, and remember the questions that have no answer yet."""
-    ready = [q for q in questions if q["id"] in replies]
+    ready = [q for q in questions if q["id"] in replies and not (owner and _expired(replies[q["id"]]))]
     waiting = [q for q in questions if q["id"] not in replies]
     parts = []
     for question in ready:
@@ -288,17 +291,21 @@ def _speak_ready(state, owner, turns, questions, replies, *, one_shot=False,
     if messages:
         turns.append({"question": "", "answer": messages[:MAX_SPEECH]})
     attributes = {"told": messages[:MAX_TOLD]} if messages else {}
-    if waiting:
-        late = time.time() - int(waiting[-1]["asked"]) > EXPIRE_SECONDS
+    if waiting and (not owner or waiting[-1] == questions[-1]):
+        # The five-minute limit is for starting a job, not for retrieving its answer.
+        target = waiting[-1]
+        late = time.time() - int(target["asked"]) > EXPIRE_SECONDS
         status = NO_ANSWER_YET if late else WORKING
-        target = waiting[-1] if not late and waiting[-1] == questions[-1] else None
-        if target:
-            turns.append({"question": target["text"], "answer": ""})
-        # A thinking document suppresses its voice fallback's reprompt in _render.
-        result = _say(f"{answers}\n{status}" if answers else status, card=answers,
-                      reprompt=ANYTHING_ELSE if not owner or target else "")
+        voice = _say(f"{answers}\n{status}" if answers else status, reprompt=ANYTHING_ELSE, card=answers)
+        voice["sessionAttributes"] = attributes
+        if not owner:
+            return _show(state, owner, turns, voice, waiting)
+        turns.append({"question": target["text"], "answer": ""})
+        result = _say(answers, card=answers) if answers else {"version": "1.0", "response": {}}
         result["sessionAttributes"] = attributes
-        return _show(state, owner, turns, result, waiting, target)
+        return _show(state, owner, turns, result, waiting, target, fallback=voice)
+    if owner and not answers:
+        return _show(state, owner, turns, EMPTY, waiting)
     if owner and ready and not messages:
         response = _screen_answer(answers, replies[ready[-1]["id"]])
     else:
@@ -366,13 +373,14 @@ def _render(result, screen):
             raise ValueError("APL response too large")
 
 
-def _show(state, owner, turns, result, waiting, target=None):
+def _show(state, owner, turns, result, waiting, target=None, *, fallback=None, followup=""):
     if owner:
         screen = {"token": uuid.uuid4().hex, "owner": owner, "turns": turns[-4:],
                   "until": int(time.time()) + IDLE_MINUTES * 60}
         if target:
-            screen.update(target=target["id"], step=0, deadline=min(int(time.time()) + SCREEN_SECONDS,
-                                                                  int(target["asked"]) + EXPIRE_SECONDS))
+            screen.update(target=target["id"], step=0)
+        if followup:
+            screen["followup"] = followup
         try:
             rendered = _render(result, screen)
         except Exception as exc:  # noqa: BLE001 - rendering must never break the audio fallback
@@ -382,10 +390,10 @@ def _show(state, owner, turns, result, waiting, target=None):
             return rendered
     if state.screen or waiting != state.questions:
         state.save(waiting)
-    return result
+    return fallback or result
 
 
-def _screen_event(event, owner, state, deadline):
+def _screen_event(event, owner, state):
     request, screen = event["request"], state.screen
     args = request.get("arguments")
     token = request.get("token")
@@ -412,27 +420,32 @@ def _screen_event(event, owner, state, deadline):
         return _show(state, owner, turns, result, state.questions), "screen action"
     if not target or args != (["poll", int(screen["step"])] if screen["step"] else ["poll"]):
         return EMPTY, "ignored screen event"
-    if time.time() >= screen["deadline"]:
+    # One read per foreground event. Reject a result that crossed the original display deadline.
+    reply = _replies([target]).get(target["id"])
+    remaining_ms = int((int(screen["until"]) - time.time()) * 1000)
+    if remaining_ms <= 0:
         return EMPTY, "expired screen event"
-    replies = _wait([target], [target], min(deadline, time.monotonic() + SCREEN_WAIT))
-    if time.time() >= min(screen["deadline"], screen["until"]):
-        return EMPTY, "expired screen event"
-    if target["id"] in replies:
-        if replies[target["id"]].get("conversation_id") != target["conversation"]:
+    if reply:
+        if reply.get("conversation_id") != target["conversation"]:
             return EMPTY, "unrelated answer"
-        answer = _answer_text(replies[target["id"]])
-        turns = [*turns[:-1], {"question": target["text"], "answer": answer[:MAX_SPEECH]}]
         remaining = [q for q in state.questions if q != target]
-        result = _screen_answer(answer, replies[target["id"]])
+        if _expired(reply):
+            state.save(remaining)
+            return {"version": "1.0", "response": {"shouldEndSession": True,
+                    "directives": [_commands(token, {"type": "Finish"})]}}, "question expired"
+        answer = _answer_text(reply)
+        turns = [*turns[:-1], {"question": target["text"], "answer": answer[:MAX_SPEECH]}]
+        result = _screen_answer(answer, reply)
         result["sessionAttributes"] = {"asked": answer.rstrip().endswith("?")}
-        return _show(state, owner, turns, result, remaining), "screen answered"
+        return _show(state, owner, turns, result, remaining, followup=target["conversation"]), "screen answered"
     step = int(screen["step"]) + 1
-    if step >= MAX_CHECKS or time.time() + SCREEN_WAIT + 2 >= screen["deadline"]:
-        turns = [*turns[:-1], {"question": target["text"], "answer": CHECK_LATER}]
-        return _show(state, owner, turns, _say(CHECK_LATER), state.questions), "screen timed out"
+    # Back off on longer jobs. Even out-of-order or accelerated callbacks can't run forever.
+    delay = min(8000, SCREEN_DELAY_MS + (step // 5) * 1500, remaining_ms - 500)
+    if delay < SCREEN_DELAY_MS or step * SCREEN_DELAY_MS >= IDLE_MINUTES * 60000:
+        return EMPTY, "screen ending"
     # Reuse the mounted document. Each command can advance the state exactly once.
     state.save(state.questions, dict(screen, step=step))
-    check = {"type": "Sequential", "sequencer": "replyPoll", "delay": SCREEN_DELAY_MS, "commands": [
+    check = {"type": "Sequential", "sequencer": "replyPoll", "delay": delay, "commands": [
         {"type": "SendEvent", "when": "${displayState == 'foreground'}", "arguments": ["poll", step]}]}
     return {"version": "1.0", "response": {"directives": [_commands(token, check)]}}, "checking"
 
@@ -483,15 +496,17 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
     if kind == APL + ".UserEvent":
         if not owner:
             return EMPTY, "unsupported screen"
-        return _screen_event(event, owner, Pending(user), deadline)
+        return _screen_event(event, owner, Pending(user))
 
     if (system.get("device") or {}).get("deviceId") and request.get("requestId"):
         _claim(request["requestId"])
     state = Pending(user)
     pending = state.questions
-    turns = []
+    turns, followup = [], ""
     if owner and owner == state.screen.get("owner") and time.time() < state.screen["until"]:
         turns = [t for t in state.screen["turns"] if t["answer"]]
+        # A long answer can outlive the normal conversation key.
+        followup = state.screen.get("followup", "")
     active_token = state.screen.get("token") if owner and state.screen.get("owner") == owner else None
     if state.screen:  # supersede any outstanding automatic check before waiting for voice
         state.save(pending)
@@ -537,7 +552,7 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
 
     if not text:
         return _show(state, owner, turns, _say(NOT_UNDERSTOOD, reprompt=ASK), pending), "not understood"
-    question = _send(user, text, str((session.get("attributes") or {}).get("told", "")))
+    question = _send(user, text, str((session.get("attributes") or {}).get("told", "")), followup)
     state.add(question)
     replies = _wait(state.questions, [question], deadline)
     return (_speak_ready(state, owner, turns, state.questions, replies, one_shot=bool(session.get("new"))),

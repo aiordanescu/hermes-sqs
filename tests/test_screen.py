@@ -164,37 +164,193 @@ def test_close_while_waiting_wins(show, monkeypatch):
     token = directive(show.send())["token"]
     q, = show.queued()
     show.reply(q, "Late")
-    wait = show.handler._wait
+    lookup = show.handler._replies
 
     def race(*args):
         show.send(token=token, args=["close"])
-        return wait(*args)
+        return lookup(*args)
 
-    monkeypatch.setattr(show.handler, "_wait", race)
+    monkeypatch.setattr(show.handler, "_replies", race)
     assert show.send(token=token, args=["poll"])["response"] == {}
     assert show.pending()
 
 
-def test_bound_and_expiry_leave_voice_retrieval(show, monkeypatch):
-    show.handler.MAX_CHECKS = 1
+@pytest.fixture
+def clock(show, monkeypatch):
+    # Move only the generated handler's clock, leaving the AWS emulator and its client alone.
+    now = [int(time.time())]
+    monkeypatch.setattr(show.handler, "time", types.SimpleNamespace(
+        time=lambda: now[0], monotonic=time.monotonic, sleep=time.sleep))
+
+    def advance(seconds):
+        now[0] += seconds
+
+    return advance
+
+
+def assert_silent_wait(result):
+    assert set(result["response"]) == {"directives"}
+    assert turns(result)[-1]["answer"] == ""
+    assert directive(result)["document"]["onMount"][0]["sequencer"] == "replyPoll"
+
+
+@pytest.mark.parametrize("minutes, seconds", [(1, 57), (10, 121), (10, 315), (10, 598), (20, 740)])
+def test_late_answer_once_then_listen_in_the_same_conversation(show, clock, minutes, seconds):
+    show.handler.IDLE_MINUTES = minutes
+    result = show.send(new=True)
+    assert_silent_wait(result)
+    assert directive(result)["document"]["settings"]["idleTimeout"] == minutes * 60000
+    token = directive(result)["token"]
+    q, = show.queued()
+    assert q["expires_at"] == show.handler.time.time() + 300
+    clock(seconds)
+    show.reply(q, "Sunny.")
+    ready = show.send(token=token, args=["poll"])
+    assert speech(ready) == "Sunny." and not show.pending()
+    assert ready["response"]["shouldEndSession"] is False and "reprompt" not in ready["response"]
+    assert turns(ready)[-1]["answer"] == "Sunny."
+    assert not directive(ready)["document"]["onMount"]
+    assert show.send(token=token, args=["poll"])["response"] == {}
+    follow = show.send(query="the forecast", token=directive(ready)["token"], attributes=ready["sessionAttributes"])
+    assert_silent_wait(follow)
+    next_q, = show.queued()
+    assert q["conversation_id"] == next_q["conversation_id"]
+    assert [t["answer"] for t in turns(follow)] == ["Sunny.", ""]
+
+
+def test_foreground_checks_back_off_without_refreshing_render_or_deadline(show, clock):
+    start = show.send()
+    token = directive(start)["token"]
+    cmd = directive(start)["document"]["onMount"][0]
+    q, = show.queued()
+    until = show.handler.time.time() + 600
+    delays = []
+    for step in range(1, 120):
+        delays.append(cmd["delay"])
+        assert 1500 <= cmd["delay"] <= 8000 and cmd["sequencer"] == "replyPoll"
+        event, = cmd["commands"]
+        assert event["when"] == "${displayState == 'foreground'}"
+        clock(cmd["delay"] / 1000)
+        show.aws.calls.clear()
+        result = show.send(token=token, args=event["arguments"])
+        assert show.aws.calls.count("BatchGetItem") == 1
+        assert not show.queued()
+        if not result["response"]:
+            break
+        assert set(result["response"]) == {"directives"}
+        update = directive(result)
+        assert update["type"] == APL + ".ExecuteCommands" and update["token"] == token
+        cmd, = update["commands"]
+        assert cmd["commands"][0]["arguments"] == ["poll", step]
+        assert show.handler.Pending("shared").screen["until"] == until
+    assert 36 < step < 120 and max(delays) > min(delays)
+    assert 0 < until - show.handler.time.time() <= 2
+    show.reply(q, "Later.")
+    clock(2)
+    assert show.send(token=token, args=event["arguments"])["response"] == {}
+    assert show.pending() and speech(show.send(name="Continue_Intent")) == "Later."
+
+
+@pytest.mark.parametrize("minutes", [1, 10, 60])
+def test_screen_expiry_does_not_claim_or_announce_a_reply(show, clock, minutes):
+    show.handler.IDLE_MINUTES = minutes
     token = directive(show.send())["token"]
-    timeout = show.send(token=token, args=["poll"])
-    assert speech(timeout) == show.handler.CHECK_LATER and show.pending()
-    assert "shouldEndSession" not in timeout["response"] and "reprompt" not in timeout["response"]
-    assert not directive(timeout)["document"]["onMount"]
-    token = directive(show.send(name="Continue_Intent"))["token"]
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now + 121)
+    q, = show.queued()
+    clock(minutes * 60)
+    show.reply(q, "Late.")
+    show.aws.calls.clear()
+    assert show.send(token=token, args=["poll"])["response"] == {}
+    assert show.aws.calls == ["GetItem"]
+
+
+def test_expiry_during_lookup_blocks_speech(show, clock, monkeypatch):
+    token = directive(show.send())["token"]
+    q, = show.queued()
+    show.reply(q, "Late.")
+    lookup = show.handler._replies
+
+    def race(*args):
+        clock(600)
+        return lookup(*args)
+
+    monkeypatch.setattr(show.handler, "_replies", race)
     assert show.send(token=token, args=["poll"])["response"] == {}
     assert show.pending()
 
 
-def test_error_is_terminal_and_never_spoken_twice(show):
+@pytest.mark.parametrize("launch", [True, False])
+def test_pending_reopen_is_silent_even_after_queue_expiry(show, clock, launch):
+    token = directive(show.send())["token"]
+    q, = show.queued()
+    show.send(token=token, args=["close"])
+    clock(350)
+    resumed = show.send("LaunchRequest" if launch else "IntentRequest", name="Continue_Intent", new=True)
+    assert_silent_wait(resumed)
+    assert not show.queued() and show.pending()
+    show.reply(q, "Ready.")
+    assert speech(show.send(token=directive(resumed)["token"], args=["poll"])) == "Ready."
+
+
+def test_active_target_survives_unread_retention_during_a_reopened_wait(show, clock):
+    token = directive(show.send())["token"]
+    q, = show.queued()
+    show.send(token=token, args=["close"])
+    clock(3500)
+    resumed = show.send("LaunchRequest", new=True)
+    assert_silent_wait(resumed)
+    clock(150)
+    show.reply(q, "Done.")
+    assert speech(show.send(token=directive(resumed)["token"], args=["poll"])) == "Done."
+
+
+def test_ready_answer_and_message_during_wait_do_not_prompt(show):
+    show.send(query="the time")
+    first, = show.queued()
+    show.send(query="the weather")
+    latest, = show.queued()
+    show.reply(first, "Noon.")
+    show.aws.dynamodb.Table(show.table).put_item(Item={
+        "request_id": show.handler.INBOX, "messages": [{"id": "a", "text": "Delivery complete."}]})
+    result = show.send(name="Continue_Intent")
+    assert speech(result) == "You asked: what's the time. Noon.\nYou have a message.\nDelivery complete."
+    assert "reprompt" not in result["response"] and "shouldEndSession" not in result["response"]
+    assert [t["answer"] for t in turns(result)] == ["Noon.", "You have a message.<br>Delivery complete.", ""]
+    token = directive(result)["token"]
+    show.reply(latest, "Sunny.")
+    done = show.send(token=token, args=["poll"])
+    assert speech(done) == "Sunny." and done["response"]["shouldEndSession"] is False
+    assert not show.pending() and not show.queued()
+
+
+def test_ready_latest_does_not_announce_older_pending_question(show):
+    show.send(query="the time")
+    first, = show.queued()
+    show.send(query="the weather")
+    latest, = show.queued()
+    show.reply(latest, "Sunny.")
+    result = show.send(name="Continue_Intent")
+    assert speech(result) == "Sunny." and result["response"]["shouldEndSession"] is False
+    assert "reprompt" not in result["response"] and not directive(result)["document"]["onMount"]
+    show.reply(first, "Noon.")
+    assert speech(show.send(name="Continue_Intent")) == "Noon."
+
+
+def test_expired_job_closes_silently_and_cannot_poll_again(show):
     token = directive(show.send())["token"]
     q, = show.queued()
     show.reply(q, "", error="expired")
     result = show.send(token=token, args=["poll"])
-    assert speech(result) == show.handler.FAILED["expired"]
+    assert set(result["response"]) == {"shouldEndSession", "directives"}
+    assert result["response"]["shouldEndSession"] and directive(result)["commands"] == [{"type": "Finish"}]
+    assert not show.pending() and show.send(token=token, args=["poll"])["response"] == {}
+
+
+def test_other_terminal_error_has_no_listening_window(show):
+    token = directive(show.send())["token"]
+    q, = show.queued()
+    show.reply(q, "", error="interrupted")
+    result = show.send(token=token, args=["poll"])
+    assert speech(result) == show.handler.FAILED["interrupted"]
     assert "shouldEndSession" not in result["response"] and "reprompt" not in result["response"]
     assert not directive(result)["document"]["onMount"] and not show.pending()
 
@@ -278,3 +434,21 @@ def test_fast_failure_does_not_listen(show):
     result = show.send()
     assert speech(result) == show.handler.FAILED["cancelled"]
     assert "shouldEndSession" not in result["response"] and "reprompt" not in result["response"]
+
+
+def test_expired_on_relaunch_does_not_add_a_status_turn(show):
+    show.send()
+    q, = show.queued()
+    show.reply(q, "", error="expired")
+    result = show.send("LaunchRequest", new=True)
+    assert set(result["response"]) == {"directives"}
+    assert not turns(result) and not directive(result)["document"]["onMount"] and not show.pending()
+
+
+def test_voice_only_keeps_both_wait_prompts(show, clock):
+    start = show.send(version=None)
+    assert speech(start) == show.handler.WORKING and "reprompt" in start["response"]
+    clock(301)
+    later = show.send(version=None, name="Continue_Intent")
+    assert speech(later) == show.handler.NO_ANSWER_YET and "reprompt" in later["response"]
+    assert "directives" not in later["response"]

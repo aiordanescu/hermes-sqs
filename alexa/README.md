@@ -27,7 +27,8 @@ Nothing at home has to be reachable from the internet.
   first. This needs plugin 0.3.0 or later.
 - **Gateway offline:** a question nobody picked up within 5 minutes is dropped, not run late.
 - **Follow-ups** are one conversation per Amazon account, on every Echo of that account. After 10 minutes without a question
-  (`FRESH_SECONDS` in `handler.py`) the next one starts a new conversation, so that old talk doesn't slow the agent down.
+  (`FRESH_SECONDS` in `handler.py`) the next one starts a new conversation. A follow-up to a delayed answer on the
+  active screen can continue the original conversation even when the wait was longer.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.
 
 Alexa passes free speech on only after a known first word, so the skill knows about 150 of them ("what", "turn", "remind
@@ -45,15 +46,17 @@ window without a spoken reminder. **Repeat** reads the last answer and **Ask ano
 **Close** leaves an unanswered question available for later. The **Stop** button cancels the displayed question.
 Saying “stop” still just closes the skill.
 
-If the answer takes longer than a second, the screen shows an animated waiting view. While that document is in the
-foreground, a delayed event checks the reply table for up to two seconds. When needed the skill schedules another
-check on the same document. The first ready answer is spoken and displayed once. Checks stop after at most 36 events
-or two minutes. A completed or idle document sends no timers to the skill. If Alexa closes the session, interrupts a
-check, or the device doesn't send the event, use “what did you find” or open the skill again.
+If the answer takes longer than a second, the waveform animates silently. A question already in progress can
+keep running past the five-minute deadline for picking it up from the queue. While the screen is in the foreground,
+the skill checks for the displayed answer at intervals that grow from 1.5 to 8 seconds. It reads out any ready
+answers or messages without adding a waiting prompt. The microphone stays closed while the displayed question
+is pending.
 
-Set the stack parameter `IdleMinutes` to change the requested display time after each new answer (default 10 minutes,
-600,000 ms). [Alexa can shorten this time](https://developer.amazon.com/en-US/docs/alexa/alexa-presentation-language/apl-document.html).
-The display timeout doesn't keep the microphone open or change the agent conversation timeout.
+Set the stack parameter `IdleMinutes` to change the requested display time (default 10 minutes, 600,000 ms).
+Checks reuse the same document and never extend its deadline. The answer appears once and starts a fresh display
+period. Completed screens send no checks. If time runs out, checks stop silently.
+[Alexa can shorten the display time](https://developer.amazon.com/en-US/docs/alexa/alexa-presentation-language/apl-document.html)
+or interrupt the session. Say “what did you find” or open the skill again to retrieve an unread answer.
 
 For an existing development skill, deploy the updated stack first. Add only the generated
 `ALEXA_PRESENTATION_APL` entry to the current development manifest's `apis.custom.interfaces` array.
