@@ -119,9 +119,10 @@ def test_ready_on_second_check_once_then_repeat_and_ask(show):
     assert not directive(answer)["document"]["onMount"]
     assert directive(answer)["document"]["settings"]["idleTimeout"] == 600000
     assert show.send(token=token, args=args)["response"] == {} and show.pending() == []
-    again = show.send(token=directive(answer)["token"], args=["repeat"])
+    again = show.send(token=directive(answer)["token"], args=["repeat", "r0"])
     assert speech(again) == speech(answer)
-    ask = show.send(token=directive(again)["token"], args=["ask"])
+    assert set(again["response"]) == {"outputSpeech"}
+    ask = show.send(token=directive(answer)["token"], args=["ask"])
     assert speech(ask) == show.handler.ASK and "reprompt" in ask["response"]
     assert show.queued() == []
     second = show.send(query="the forecast")
@@ -397,7 +398,7 @@ def test_fast_statement_listens_once_then_silence(show, new):
     assert not directive(result)["document"]["onMount"]
     token = directive(result)["token"]
     assert show.send("SessionEndedRequest", token=token)["response"] == {}
-    assert show.send(token=token, args=["repeat"])["response"] == {}
+    assert show.send(token=token, args=["repeat", "r0"])["response"] == {}
     assert show.queued() == []
 
 
@@ -454,42 +455,162 @@ def test_voice_only_keeps_both_wait_prompts(show, clock):
     assert "directives" not in later["response"]
 
 
+def complete(show, text):
+    pending = show.send()
+    question, = show.queued()
+    show.reply(question, text)
+    return show.send(token=directive(pending)["token"], args=["poll"])
+
+
+def test_header_ask_on_welcome_and_ready_is_scoped_and_listens(show):
+    result = show.send("LaunchRequest", new=True)
+    token = directive(result)["token"]
+    ask = show.send(token=token, args=["ask"], request_id="tap")
+    assert speech(ask) == show.handler.ASK and ask["response"]["shouldEndSession"] is False
+    assert "reprompt" in ask["response"] and "directives" not in ask["response"]
+    assert show.send(token=token, args=["ask"], request_id="tap")["response"] == {}
+    assert show.send(token=token, args=["stop"])["response"] == {}
+    ready = complete(show, "Ready")
+    assert show.send(token=token, args=["ask"])["response"] == {}
+    ask = show.send(token=directive(ready)["token"], args=["ask"], attributes={"asked": True})
+    assert speech(ask) == show.handler.ASK and ask["sessionAttributes"] == {"asked": True}
+    assert not show.queued()
+
+
+def test_message_specific_replay_does_not_remount_or_dispatch(show, clock):
+    previous = complete(show, "First & <b>only</b>\nmore")
+    ready = complete(show, "Second")
+    token = directive(ready)["token"]
+    first, second = turns(ready)
+    assert first["answer"] == "First &amp; &lt;b&gt;only&lt;/b&gt;<br>more"
+    args = ["repeat", first["ref"]]
+    assert show.send(token=directive(previous)["token"], args=args)["response"] == {}
+    for other in ({"session": "old"}, {"user": "two"}, {"current": "old"}, {"device": "other"}, {"new": True}):
+        assert show.send(token=token, args=args, **other)["response"] == {}
+    for bad in ([], ["repeat"], ["repeat", -1], ["repeat", True], ["repeat", "r01"], ["repeat", "r2"],
+                ["repeat", "say this"], ["repeat", {"ref": "r0"}], [*args, "extra"], ["ask", "r1"], ["stop"]):
+        assert show.send(token=token, args=bad)["response"] == {}
+    state = show.handler.Pending("shared")
+    replay = show.send(token=token, args=args, request_id="once", attributes={"asked": True})
+    assert speech(replay) == "First &amp; &lt;b&gt;only&lt;/b&gt;\nmore"
+    assert replay["sessionAttributes"] == {"asked": True}
+    assert set(replay["response"]) == {"outputSpeech"}
+    assert show.send(token=token, args=args, request_id="once")["response"] == {}
+    assert speech(show.send(token=token, args=["repeat", second["ref"]])) == "Second"
+    assert show.handler.Pending("shared").revision == state.revision
+    clock(600)
+    assert show.send(token=token, args=args)["response"] == {}
+    assert show.send(token=token, args=["ask"])["response"] == {}
+    assert not show.queued() and not show.pending()
+
+
+def test_replay_references_survive_pruning_and_display_truncation(show):
+    # Force removal of preceding rows, then clipping within the remaining answer.
+    state = show.handler.Pending("shared")
+    owner = show.handler._owner({"context": {"System": {"device": {"deviceId": "hub"}}},
+                                 "session": {"sessionId": "open"}}, SKILL, "one")
+    text = "🐾" * 7400
+    history = [{"question": "Before", "answer": "Hidden"}, {"question": "Next", "answer": text}]
+    result = show.handler._show(state, owner, history, show.handler._say(text, card=text), [])
+    visible, = turns(result)
+    assert visible["ref"] == "r1" and visible["answer"].endswith("…")
+    assert len(json.dumps(result).encode()) <= 118000
+    token = directive(result)["token"]
+    assert show.send(token=token, args=["repeat", "r0"])["response"] == {}
+    replay = show.send(token=token, args=["repeat", visible["ref"]])
+    assert speech(replay) == speech(result) and "…" not in speech(replay)
+    assert not show.queued()
+
+
+def test_replay_while_pending_keeps_next_poll_and_original_deadline(show, clock):
+    complete(show, "Earlier")
+    pending = show.send(query="next")
+    question, = show.queued()
+    token = directive(pending)["token"]
+    poll = directive(show.send(token=token, args=["poll"]))["commands"][0]
+    state = show.handler.Pending("shared")
+    clock(17)
+    for invalid in (["ask"], ["repeat", "r1"], ["poll", True], ["poll", 1.0]):
+        assert show.send(token=token, args=invalid)["response"] == {}
+    replay = show.send(token=token, args=["repeat", turns(pending)[0]["ref"]])
+    assert speech(replay) == "Earlier" and set(replay["response"]) == {"outputSpeech"}
+    current = show.handler.Pending("shared")
+    assert current.revision == state.revision and current.screen == state.screen
+    assert current.questions == state.questions and not show.queued()
+    show.reply(question, "New")
+    args = poll["commands"][0]["arguments"]
+    done = show.send(token=token, args=args)
+    assert speech(done) == "New" and done["response"]["shouldEndSession"] is False
+    assert [t["answer"] for t in turns(done)] == ["Earlier", "New"]
+    assert show.send(token=token, args=args)["response"] == {} and not show.pending()
+
+
+@pytest.mark.parametrize("action", ["stop", "close"])
+def test_tap_wins_over_concurrent_empty_poll(show, monkeypatch, action):
+    token = directive(show.send())["token"]
+    question, = show.queued()
+    save = show.handler.Pending.save
+
+    def race(state, questions, screen=None):
+        monkeypatch.setattr(show.handler.Pending, "save", save)
+        next_poll = directive(show.send(token=token, args=["poll"]))
+        assert next_poll["commands"][0]["commands"][0]["arguments"] == ["poll", 1]
+        save(state, questions, screen)
+
+    monkeypatch.setattr(show.handler.Pending, "save", race)
+    assert directive(show.send(token=token, args=[action]))["commands"] == [{"type": "Finish"}]
+    show.reply(question, "Too late")
+    assert show.send(token=token, args=["poll", 1])["response"] == {}
+    assert bool(show.pending()) == (action == "close")
+    assert [item["cancel"] for item in show.queued()] == ([question["request_id"]] if action == "stop" else [])
+
+
+def test_close_during_replay_claim_suppresses_speech(show, monkeypatch):
+    token = directive(complete(show, "Earlier"))["token"]
+    claim = show.handler._claim
+
+    def race(request_id):
+        claim(request_id)
+        show.send(token=token, args=["close"])
+
+    monkeypatch.setattr(show.handler, "_claim", race)
+    assert show.send(token=token, args=["repeat", "r0"])["response"] == {}
+
+
 @pytest.mark.parametrize("width", [960, 1024, 1280, 1920])
-def test_action_rows_share_a_centerline_without_clipping(show, width):
-    """Measure the viewport units emitted by the generated Lambda, including the peak animated height."""
+def test_transcript_reclaims_footer_and_wave_is_centered_without_clipping(show, width):
     scale = width / 1024
 
     def pixels(value):
         assert value.endswith("vw")
-        return float(value[:-2]) * width / 100
-
-    def layout(history, thinking=False):
-        doc = show.handler.apl_directive(token="layout", turns=history, thinking=thinking, poll_ms=1500)["document"]
-        root, = doc["mainTemplate"]["items"]
-        body, row = root["items"][-2:]
-        assert body["grow"] == 1 and row["alignItems"] == "center"
-        if history:
-            assert body["type"] == "ScrollView" and body["height"] == 0
-        if len(history) > 1:
-            assert doc["onMount"][-1] == {"type": "ScrollToComponent", "componentId": "turn1", "align": "first"}
-        height = pixels(row["height"])
-        center = pixels(root["paddingBottom"]) + height / 2
-        assert center == pytest.approx(53 * scale, abs=0.02)
-        return row["items"], height, center
+        return float(value[:-2]) * scale * 1024 / 100
 
     reply = {"question": "When?", "answer": "Today."}
-    for history, labels in [([], ["Ask a question"]), ([reply], ["Repeat", "Ask another"])]:
-        buttons, height, _ = layout(history)
-        assert [b["accessibilityLabel"] for b in buttons] == labels
-        assert height == pytest.approx(66 * scale, abs=0.02)
-        assert all(pixels(b["height"]) == height for b in buttons)
-
-    for previous in ([], [reply]):
-        (wave, label, stop), height, center = layout([*previous, {"question": "What time?"}], thinking=True)
-        assert height == pytest.approx(94 * scale, abs=0.02)
-        assert label["text"] == "Thinking…" and stop["accessibilityLabel"] == "Stop"
-        assert pixels(stop["height"]) == pytest.approx(72 * scale, abs=0.02)
-        assert center - pixels(stop["height"]) / 2 == pytest.approx(17 * scale, abs=0.03)
-        assert wave["alignItems"] == "center"
+    for thinking in (False, True):
+        history = [reply, {"question": "Next?"}] if thinking else [reply]
+        doc = show.handler.apl_directive(token="layout", turns=history, thinking=thinking, poll_ms=1500)["document"]
+        root, = doc["mainTemplate"]["items"]
+        header, divider, body, *footer = root["items"]
+        assert body["type"] == "ScrollView" and body["grow"] == 1 and body["height"] == 0
+        icon, answer = body["item"]["items"][0]["items"][1]["items"]
+        assert pixels(icon["width"]) == pixels(icon["height"]) == pytest.approx(60 * scale, abs=0.03)
+        assert pixels(icon["width"]) + pixels(answer["spacing"]) == pytest.approx(62 * scale, abs=0.03)
+        assert pixels(answer["width"]) == pytest.approx(860 * scale, abs=0.03)
+        if not thinking:
+            assert footer == [] and pixels(root["paddingBottom"]) == pytest.approx(20 * scale, abs=0.02)
+            continue
+        assert doc["onMount"][-1] == {"type": "ScrollToComponent", "componentId": "turn1", "align": "first"}
+        stop, = footer
+        assert stop["accessibilityLabel"] == "Stop waiting" and stop["alignSelf"] == "center"
+        height = pixels(stop["height"])
+        center = pixels(root["paddingBottom"]) + height / 2
+        assert height == pytest.approx(94 * scale, abs=0.02) and center == pytest.approx(53 * scale, abs=0.02)
+        box = stop["item"]
+        assert box["justifyContent"] == box["alignItems"] == "center"
+        left = pixels(root["paddingLeft"]) + pixels(box["paddingLeft"])
+        assert left == pytest.approx(pixels(root["paddingRight"]), abs=0.03)
+        wave, = box["items"]
+        bar, = wave["items"]
+        assert pixels(bar["width"]) * 20 + pixels(bar["spacing"]) * 19 < pixels(stop["width"])
         peak = max(pixels(bar["h"]) * max(1, bar["scale"]) for bar in wave["data"])
         assert peak < height and center - peak / 2 == pytest.approx(11.5 * scale, abs=0.03)

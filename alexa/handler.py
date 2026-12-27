@@ -348,7 +348,8 @@ def _commands(token, *commands):
 def _render(result, screen):
     # Use the larger ASCII-escaped wire representation, including the card, attributes and SSML.
     # Discard old turns first. Long speech and links on the app card survive display truncation.
-    turns = list(screen["turns"])
+    # Keep references relative to the original document even if older rows must be dropped.
+    turns = [dict(turn, ref=f"r{i}") for i, turn in enumerate(screen["turns"])]
     while True:
         thinking = bool(screen.get("target"))
         directive = apl_directive(token=screen["token"], turns=turns, thinking=thinking,
@@ -361,6 +362,7 @@ def _render(result, screen):
             response.pop("reprompt", None)
         rendered = dict(result, response=response)
         if len(json.dumps(rendered).encode()) <= 118_000:
+            screen["first"] = len(screen["turns"]) - len(turns)
             return rendered
         if len(turns) > 1:
             turns.pop(0)
@@ -403,22 +405,37 @@ def _screen_event(event, owner, state):
         return EMPTY, "stale screen"
     turns = screen["turns"]
     target = next((q for q in state.questions if q["id"] == screen.get("target")), None)
-    if args == ["close"] or args == ["stop"]:
-        remaining = state.questions
-        if args == ["stop"] and target:
-            remaining = [q for q in remaining if q != target]
-        state.save(remaining)
-        if args == ["stop"] and target:
+    if args == ["close"] or (args == ["stop"] and target):
+        cancel = args == ["stop"]
+        remaining = [q for q in state.questions if not cancel or q != target]
+        try:
+            state.save(remaining)
+        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+            # A concurrent empty poll may have advanced the step on this same document.
+            state.load()
+            if state.screen.get("token") != token or time.time() >= screen["until"]:
+                return EMPTY, "superseded"
+            state.save([q for q in state.questions if not cancel or q != target])
+        if cancel:
             _cancel([target])
         return {"version": "1.0", "response": {"shouldEndSession": True,
                 "directives": [_commands(token, {"type": "Finish"})]}}, "closed"
-    if not target and (args == ["ask"] or (args == ["repeat"] and turns and turns[-1]["answer"])):
+    # Only accept references to answers in this presentation. Never speak event-supplied text.
+    answer = next((t["answer"] for i, t in enumerate(turns)
+                   if i >= screen.get("first", len(turns)) and args == ["repeat", f"r{i}"]), "")
+    if answer or (not target and args == ["ask"]):
         _claim(request["requestId"])
-        text = ASK if args == ["ask"] else turns[-1]["answer"]
-        result = _say(text, reprompt=ASK)
+        # Recheck after deduplication without taking the pending poll's revision or remounting.
+        state.load()
+        if state.screen.get("token") != token or time.time() >= screen["until"]:
+            return EMPTY, "superseded"
+        result = _say(answer) if answer else _say(ASK, reprompt=ASK)
+        if answer:
+            result["response"].pop("shouldEndSession")
         result["sessionAttributes"] = event["session"].get("attributes") or {}
-        return _show(state, owner, turns, result, state.questions), "screen action"
-    if not target or args != (["poll", int(screen["step"])] if screen["step"] else ["poll"]):
+        return result, "screen action"
+    if (not target or args != (["poll", int(screen["step"])] if screen["step"] else ["poll"])
+            or (len(args) == 2 and type(args[1]) is not int)):
         return EMPTY, "ignored screen event"
     # One read per foreground event. Reject a result that crossed the original display deadline.
     reply = _replies([target]).get(target["id"])

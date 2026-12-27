@@ -42,9 +42,13 @@ leave the gateway's default alone, see "A model of its own" in the [README](../R
 Rectangular landscape Echo displays with [APL 1.8 or later](https://developer.amazon.com/en-US/docs/alexa/alexa-presentation-language/apl-interface.html)
 show a welcome screen, then up to four recent turns from the current session. Other devices keep the voice flow.
 After a quick or delayed answer, Alexa listens for a follow-up for a few seconds. Silence ends that listening
-window without a spoken reminder. **Repeat** reads the last answer and **Ask another** opens the microphone.
-**Close** leaves an unanswered question available for later. The **Stop** button cancels the displayed question.
-Saying “stop” still just closes the skill.
+window without a spoken reminder.
+
+- Tap the name or logo at the top left to ask a question on the welcome screen or after a reply.
+- Scroll through the conversation and tap the small waveform beside an answer to hear just that reply again.
+  This also works while you wait for a new answer.
+- Tap the animated waveform at the bottom to cancel the pending question.
+- Tap **×** or say “stop” to close the skill and leave an unanswered question available for later.
 
 If the answer takes longer than a second, the waveform animates silently. A question already in progress can
 keep running past the five-minute deadline for picking it up from the queue. While the screen is in the foreground,

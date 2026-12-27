@@ -44,23 +44,20 @@ def _apl_wave(scale=1, *, timeout=0):
     return _apl_row(bar, data=bars)
 
 
-def _apl_button(event, label, width, height, bg, fg, size, spacing=0):
-    u = _apl_vw
-    content = _apl_text(label, size, fg, 400 if event == "close" else 500, textAlign="center",
-                        textAlignVertical="center", height="100%")
-    if event == "stop":
-        content = _apl_row({"type": "Frame", "width": u(19), "height": u(19), "borderRadius": u(4),
-                            "backgroundColor": "#adddff"}, dict(content, spacing=u(18)),
-                           justifyContent="center", height="100%")
-    # Center across the whole pill. Stop's icon and intrinsic-width label share one row.
-    content["width"] = "100%"
-    # The tap deliberately cancels any outstanding one-shot poll. Ordinary scrolling does not.
-    press = [{"type": "Idle", "sequencer": "replyPoll"}] if event in ("stop", "close") else []
-    press.append({"type": "SendEvent", "arguments": [event]})
-    return {"type": "TouchWrapper", "width": u(width), "height": u(height), "spacing": u(spacing),
-            "accessibilityLabel": "Close" if event == "close" else label, "onPress": press,
-            "item": {"type": "Frame", "width": "100%", "height": "100%", "backgroundColor": bg,
-                      "borderRadius": u(height / 2), "item": content}}
+def _apl_touch(action, label, item, *args, **props):
+    # Keep polling on its own sequencer during scroll and replay. Only stop or close interrupts it.
+    press = [{"type": "Idle", "sequencer": "replyPoll"}] if action in ("stop", "close") else []
+    press.append({"type": "SendEvent", "arguments": [action, *args]})
+    return dict(type="TouchWrapper", style="tap", accessibilityLabel=label, onPress=press, item=item, **props)
+
+
+def _apl_button(action, label, width, bg, fg, size, spacing=0):
+    close = action == "close"
+    text = _apl_text(label, size, fg, 400 if close else 500, textAlign="center",
+                     textAlignVertical="center", height="100%", width="100%")
+    frame = dict(type="Frame", width="100%", height="100%", backgroundColor=bg, borderRadius=_apl_vw(33), item=text)
+    return _apl_touch(action, "Close" if close else label, frame, width=_apl_vw(width), height=_apl_vw(66),
+                      spacing=_apl_vw(spacing))
 
 
 def _apl_transcript():
@@ -69,16 +66,17 @@ def _apl_transcript():
                 "width": "auto", "height": "auto", "maxWidth": "94%",
                 "paddingLeft": u(28), "paddingRight": u(28), "paddingTop": u(16), "paddingBottom": u(16),
                 "borderRadius": u(36), "borderBottomRightRadius": u(10),
-                "backgroundColor": "${data.current ? '#1267d9' : '#173d74'}",
-                "item": _apl_text("${data.question}", 31, "${data.current ? '#ffffff' : '#dceeff'}",
-                                  textAlign="center")}
-    answer = _apl_row(_apl_wave(0.76),
+                "backgroundColor": "#1267d9", "item": _apl_text("${data.question}", 31, textAlign="left")}
+    icon = _apl_row(_apl_wave(0.76), align="start", width="100%", height="100%")
+    replay = _apl_touch("repeat", "Repeat this answer", icon, "${replyRef}", width=u(60), height=u(60))
+    answer = _apl_row(replay,
                       _apl_text("${data.answer}", 33, "${data.current ? '#ffffff' : '#d8e7ff'}",
-                                "${data.current ? 500 : 400}", spacing=u(23), width=u(860), shrink=1, height="auto"),
+                                "${data.current ? 500 : 400}", spacing=u(2), width=u(860), shrink=1, height="auto"),
                       when="${data.answer != ''}", spacing=u(26), align="start")
     turns = {"type": "Container", "width": "100%", "height": "auto", "paddingTop": u(26), "paddingBottom": u(10),
              "data": "${conversation.turns}", "items": [
-                 {"type": "Container", "id": "turn${index}", "spacing": u(26), "items": [question, answer]}]}
+                 {"type": "Container", "id": "turn${index}", "spacing": u(26),
+                  "bind": [{"name": "replyRef", "value": "${data.ref}"}], "items": [question, answer]}]}
     return {"type": "ScrollView", "width": "100%", "height": 0, "grow": 1, "item": turns}
 
 
@@ -91,43 +89,41 @@ def apl_directive(*, token, turns, thinking=False, idle_minutes=10, title="Assis
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         return _apl_html.escape(text, quote=False).replace("\n", "<br>")
 
-    history = [{"question": plain(t.get("question", "")), "answer": plain(t.get("answer", ""))}
-               for t in turns if t.get("question") or t.get("answer")]
+    history = [{"question": plain(t.get("question", "")), "answer": plain(t.get("answer", "")),
+                "ref": t.get("ref", f"r{i}")} for i, t in enumerate(turns) if t.get("question") or t.get("answer")]
     for i, turn in enumerate(history):
         turn["current"] = i == len(history) - 1
     clock = "${Time.format('h:mm', localTime) + (Time.hours(localTime) >= 12 ? ' PM' : ' AM')}"
-    header = _apl_row(_apl_wave(), _apl_text("${conversation.title}", 38, "#f5faff", 600,
-                                             spacing=u(18), grow=1, shrink=1, maxLines=1),
+    brand = _apl_row(_apl_wave(), _apl_text("${conversation.title}", 38, "#f5faff", 600,
+                                           spacing=u(18), shrink=1, maxLines=1), height=u(76))
+    if not thinking:
+        brand = _apl_touch("ask", "Ask another question", brand)
+    header = _apl_row(dict(brand, maxWidth="65%"), {"type": "Frame", "grow": 1},
                       _apl_text(clock, 28, "#c4d7f3", when="${localTime != null}"),
-                      _apl_button("close", "×", 66, 66, "#173153", "#e4f4ff", 43, 34), height=u(115))
+                      _apl_button("close", "×", 66, "#173153", "#e4f4ff", 43, 34), height=u(115))
     body = _apl_transcript() if history else {"type": "Container", "grow": 1, "justifyContent": "center", "items": [
         _apl_text("How can I help?", 37, "#d8e7ff", textAlign="center")] if not thinking else []}
-    # Anchor both rows to the reply buttons' center, leaving the rest to the transcript.
-    button_height = 66
-    row_height = 94 if thinking else button_height
-    center_from_bottom = 20 + button_height / 2
+    footer = []
     mount = []
     if thinking:
         if poll_ms > 0:
             # APL tests a command's when before its delay. Test visibility on the child instead.
             mount.append({"type": "Sequential", "sequencer": "replyPoll", "delay": int(poll_ms), "commands": [
                 {"type": "SendEvent", "when": "${displayState == 'foreground'}", "arguments": ["poll"]}]})
-        actions = _apl_row(_apl_wave(timeout=timeout), _apl_text("Thinking…", 37, "#92dbff", spacing=u(31), grow=1),
-                           _apl_button("stop", "Stop", 172, 72, "#193960", "#e4f3ff", 28), height=u(row_height))
-    else:
-        buttons = []
-        if history and history[-1]["answer"]:
-            buttons.append(_apl_button("repeat", "Repeat", 266, button_height, "#a3ddff", "#091e3c", 27))
-        buttons.append(_apl_button("ask", "Ask another" if history else "Ask a question",
-                                   302, button_height, "#183963", "#edf6ff", 27, 20))
-        actions = _apl_row(*buttons, paddingLeft=u(62), height=u(row_height))
+        wave = _apl_row(_apl_wave(timeout=timeout), width="100%", height="100%", justifyContent="center",
+                        paddingLeft=u(2))  # Offset the difference between the two outer margins.
+        footer.append(_apl_touch("stop", "Stop waiting", wave, width=u(280), height=u(94), alignSelf="center"))
+    elif not history:
+        button = _apl_button("ask", "Ask a question", 302, "#183963", "#edf6ff", 27)
+        footer.append(dict(button, alignSelf="center"))
     if len(history) > 1:
         mount.append({"type": "ScrollToComponent", "componentId": f"turn{len(history) - 1}", "align": "first"})
     divider = {"type": "Frame", "backgroundColor": "#1b3556", "width": "100%", "height": u(2)}
     root = {"type": "Container", "width": "100vw", "height": "100vh", "paddingLeft": u(50), "paddingRight": u(52),
-            "paddingBottom": u(center_from_bottom - row_height / 2),
-            "items": [header, divider, body, actions]}
+            "paddingBottom": u(6 if thinking else 20),
+            "items": [header, divider, body, *footer]}
     doc = {"type": "APL", "version": "1.8", "theme": "dark", "background": "#07182f",
+           "styles": {"tap": {"values": [{"when": "${state.pressed}", "opacity": 0.7}]}},
            "settings": {"idleTimeout": timeout}, "onMount": mount,
            "mainTemplate": {"parameters": ["conversation"], "items": [root]}}
     return {"type": "Alexa.Presentation.APL.RenderDocument", "token": token, "document": doc,
