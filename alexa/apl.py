@@ -102,6 +102,10 @@ def apl_directive(*, token, turns, thinking=False, idle_minutes=10, title="Assis
                       _apl_button("close", "×", 66, 66, "#173153", "#e4f4ff", 43, 34), height=u(115))
     body = _apl_transcript() if history else {"type": "Container", "grow": 1, "justifyContent": "center", "items": [
         _apl_text("How can I help?", 37, "#d8e7ff", textAlign="center")] if not thinking else []}
+    # Anchor both rows to the reply buttons' center, leaving the rest to the transcript.
+    button_height = 66
+    row_height = 94 if thinking else button_height
+    center_from_bottom = 20 + button_height / 2
     mount = []
     if thinking:
         if poll_ms > 0:
@@ -109,19 +113,20 @@ def apl_directive(*, token, turns, thinking=False, idle_minutes=10, title="Assis
             mount.append({"type": "Sequential", "sequencer": "replyPoll", "delay": int(poll_ms), "commands": [
                 {"type": "SendEvent", "when": "${displayState == 'foreground'}", "arguments": ["poll"]}]})
         actions = _apl_row(_apl_wave(timeout=timeout), _apl_text("Thinking…", 37, "#92dbff", spacing=u(31), grow=1),
-                           _apl_button("stop", "Stop", 172, 72, "#193960", "#e4f3ff", 28), height=u(94))
+                           _apl_button("stop", "Stop", 172, 72, "#193960", "#e4f3ff", 28), height=u(row_height))
     else:
         buttons = []
         if history and history[-1]["answer"]:
-            buttons.append(_apl_button("repeat", "Repeat", 266, 66, "#a3ddff", "#091e3c", 27))
+            buttons.append(_apl_button("repeat", "Repeat", 266, button_height, "#a3ddff", "#091e3c", 27))
         buttons.append(_apl_button("ask", "Ask another" if history else "Ask a question",
-                                   302, 66, "#183963", "#edf6ff", 27, 20))
-        actions = _apl_row(*buttons, paddingLeft=u(62), height=u(66))
+                                   302, button_height, "#183963", "#edf6ff", 27, 20))
+        actions = _apl_row(*buttons, paddingLeft=u(62), height=u(row_height))
     if len(history) > 1:
         mount.append({"type": "ScrollToComponent", "componentId": f"turn{len(history) - 1}", "align": "first"})
     divider = {"type": "Frame", "backgroundColor": "#1b3556", "width": "100%", "height": u(2)}
     root = {"type": "Container", "width": "100vw", "height": "100vh", "paddingLeft": u(50), "paddingRight": u(52),
-            "paddingBottom": u(72 if thinking else 20), "items": [header, divider, body, actions]}
+            "paddingBottom": u(center_from_bottom - row_height / 2),
+            "items": [header, divider, body, actions]}
     doc = {"type": "APL", "version": "1.8", "theme": "dark", "background": "#07182f",
            "settings": {"idleTimeout": timeout}, "onMount": mount,
            "mainTemplate": {"parameters": ["conversation"], "items": [root]}}

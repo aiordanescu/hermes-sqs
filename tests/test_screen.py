@@ -452,3 +452,44 @@ def test_voice_only_keeps_both_wait_prompts(show, clock):
     later = show.send(version=None, name="Continue_Intent")
     assert speech(later) == show.handler.NO_ANSWER_YET and "reprompt" in later["response"]
     assert "directives" not in later["response"]
+
+
+@pytest.mark.parametrize("width", [960, 1024, 1280, 1920])
+def test_action_rows_share_a_centerline_without_clipping(show, width):
+    """Measure the viewport units emitted by the generated Lambda, including the peak animated height."""
+    scale = width / 1024
+
+    def pixels(value):
+        assert value.endswith("vw")
+        return float(value[:-2]) * width / 100
+
+    def layout(history, thinking=False):
+        doc = show.handler.apl_directive(token="layout", turns=history, thinking=thinking, poll_ms=1500)["document"]
+        root, = doc["mainTemplate"]["items"]
+        body, row = root["items"][-2:]
+        assert body["grow"] == 1 and row["alignItems"] == "center"
+        if history:
+            assert body["type"] == "ScrollView" and body["height"] == 0
+        if len(history) > 1:
+            assert doc["onMount"][-1] == {"type": "ScrollToComponent", "componentId": "turn1", "align": "first"}
+        height = pixels(row["height"])
+        center = pixels(root["paddingBottom"]) + height / 2
+        assert center == pytest.approx(53 * scale, abs=0.02)
+        return row["items"], height, center
+
+    reply = {"question": "When?", "answer": "Today."}
+    for history, labels in [([], ["Ask a question"]), ([reply], ["Repeat", "Ask another"])]:
+        buttons, height, _ = layout(history)
+        assert [b["accessibilityLabel"] for b in buttons] == labels
+        assert height == pytest.approx(66 * scale, abs=0.02)
+        assert all(pixels(b["height"]) == height for b in buttons)
+
+    for previous in ([], [reply]):
+        (wave, label, stop), height, center = layout([*previous, {"question": "What time?"}], thinking=True)
+        assert height == pytest.approx(94 * scale, abs=0.02)
+        assert label["text"] == "Thinking…" and stop["accessibilityLabel"] == "Stop"
+        assert pixels(stop["height"]) == pytest.approx(72 * scale, abs=0.02)
+        assert center - pixels(stop["height"]) / 2 == pytest.approx(17 * scale, abs=0.03)
+        assert wave["alignItems"] == "center"
+        peak = max(pixels(bar["h"]) * max(1, bar["scale"]) for bar in wave["data"])
+        assert peak < height and center - peak / 2 == pytest.approx(11.5 * scale, abs=0.03)
