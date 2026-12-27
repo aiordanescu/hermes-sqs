@@ -415,7 +415,8 @@ def test_a_message_is_announced_and_read_out_once(skill, notify):
     response = skill.request("LaunchRequest", new=True)
     assert speech(response) == "You have 2 messages.\nThe backup failed.\nThe door is open."
     assert is_open(response) and "door" in response["response"]["card"]["content"]
-    assert speech(skill.request("LaunchRequest", new=True)).startswith("Hi.")
+    quiet = skill.request("LaunchRequest", new=True)
+    assert is_open(quiet) and speech(quiet) == '<break time="10ms"/>'
 
     # The agent learns what the next question is about.
     skill.handler.WAIT_SECONDS = 0.1

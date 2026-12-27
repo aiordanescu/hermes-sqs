@@ -259,6 +259,12 @@ def _say(text: str, *, reprompt: str = "", card: str = "", listen: bool = False)
     return {"version": "1.0", "response": response}
 
 
+def _listen():
+    """Alexa expects outputSpeech to open the mic. Give it a short pause and no reprompt."""
+    return {"version": "1.0", "response": {"shouldEndSession": False,
+            "outputSpeech": {"type": "SSML", "ssml": '<speak><break time="10ms"/></speak>'}}}
+
+
 def _answer_text(reply: dict) -> str:
     if reply.get("status") == "ok":
         return _XML_BAD_RE.sub("", str(reply.get("text") or "")) or FAILED["empty_reply"]
@@ -406,20 +412,28 @@ def _screen_event(event, owner, state):
     turns = screen["turns"]
     target = next((q for q in state.questions if q["id"] == screen.get("target")), None)
     if args == ["close"] or (args == ["stop"] and target):
-        cancel = args == ["stop"]
-        remaining = [q for q in state.questions if not cancel or q != target]
+        def dismiss():
+            if args == ["close"]:
+                state.save(state.questions)
+                return {"version": "1.0", "response": {"shouldEndSession": True,
+                        "directives": [_commands(token, {"type": "Finish"})]}}
+            # Replace the polling document and remove just this question in the same write.
+            remaining = [q for q in state.questions if q != target]
+            quiet = dict(EMPTY, sessionAttributes=event["session"].get("attributes") or {})
+            return _show(state, owner, turns[:-1], quiet, remaining, followup=target["conversation"])
+
         try:
-            state.save(remaining)
+            result = dismiss()
         except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
             # A concurrent empty poll may have advanced the step on this same document.
             state.load()
             if state.screen.get("token") != token or time.time() >= screen["until"]:
                 return EMPTY, "superseded"
-            state.save([q for q in state.questions if not cancel or q != target])
-        if cancel:
+            result = dismiss()
+        if args == ["stop"]:
             _cancel([target])
-        return {"version": "1.0", "response": {"shouldEndSession": True,
-                "directives": [_commands(token, {"type": "Finish"})]}}, "closed"
+            return result, "cancelled"
+        return result, "closed"
     # Only accept references to answers in this presentation. Never speak event-supplied text.
     answer = next((t["answer"] for i, t in enumerate(turns)
                    if i >= screen.get("first", len(turns)) and args == ["repeat", f"r{i}"]), "")
@@ -429,7 +443,7 @@ def _screen_event(event, owner, state):
         state.load()
         if state.screen.get("token") != token or time.time() >= screen["until"]:
             return EMPTY, "superseded"
-        result = _say(answer) if answer else _say(ASK, reprompt=ASK)
+        result = _say(answer) if answer else _listen()
         if answer:
             result["response"].pop("shouldEndSession")
         result["sessionAttributes"] = event["session"].get("attributes") or {}
@@ -548,8 +562,8 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
         if replies or messages or (owner and pending):
             return (_speak_ready(state, owner, turns, pending, replies, messages=messages),
                     f"launch, {len(replies)} answered{', messages' if messages else ''}")
-        hello = f"I'm still working on your last question. {ASK}" if pending else f"Hi. {ASK}"
-        return _show(state, owner, turns, _say(hello, reprompt=ASK), pending), "launch"
+        result = _say("I'm still working on your last question.", listen=True) if pending else _listen()
+        return _show(state, owner, turns, result, pending), "launch"
 
     if name == CONTINUE_INTENT or text.lower().rstrip("?. ") in CONTINUE_SAMPLES:
         messages = _take_messages()

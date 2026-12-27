@@ -85,9 +85,23 @@ def test_audio_fallback(show, options):
     assert len(show.queued()) == 1
 
 
+def assert_listening(result, *, screen=False):
+    response = result["response"]
+    expected = {"outputSpeech", "shouldEndSession"}
+    assert set(response) == (expected | {"directives"} if screen else expected)
+    assert response["shouldEndSession"] is False
+    assert response["outputSpeech"] == {"type": "SSML", "ssml": '<speak><break time="10ms"/></speak>'}
+
+
+def test_plain_voice_launch_listens_once_without_a_greeting(show):
+    assert_listening(show.send("LaunchRequest", version=None, new=True))
+    assert not show.queued()
+
+
 def test_launch_and_completed_checks_are_quiet(show):
     r = show.send("LaunchRequest", version="2024.3", new=True)
-    assert "Hi." in speech(r) and turns(r) == []
+    assert_listening(r, screen=True)
+    assert turns(r) == []
     doc = directive(r)["document"]
     assert doc["settings"]["idleTimeout"] == 600000 and not doc["onMount"]
     show.aws.calls.clear()
@@ -123,7 +137,7 @@ def test_ready_on_second_check_once_then_repeat_and_ask(show):
     assert speech(again) == speech(answer)
     assert set(again["response"]) == {"outputSpeech"}
     ask = show.send(token=directive(answer)["token"], args=["ask"])
-    assert speech(ask) == show.handler.ASK and "reprompt" in ask["response"]
+    assert_listening(ask)
     assert show.queued() == []
     second = show.send(query="the forecast")
     assert turns(second)[0]["answer"] == "Sun &amp; rain?" and turns(second)[-1]["question"].endswith("forecast")
@@ -146,6 +160,14 @@ def test_stopping_during_pending(show, action):
     q, = show.queued()
     if action == "session end":
         show.send("SessionEndedRequest", viewport={})
+    elif action == "stop":
+        ready = show.send(token=token, args=["stop"])
+        assert set(ready["response"]) == {"directives"}
+        assert not turns(ready) and not directive(ready)["document"]["onMount"]
+        fresh = directive(ready)["token"]
+        assert fresh != token
+        assert_listening(show.send(token=fresh, args=["ask"]))
+        assert show.send(token=token, args=["stop"])["response"] == {}
     elif action in ("cancel", "voice stop"):
         result = show.send(name="AMAZON.CancelIntent" if action == "cancel" else "AMAZON.StopIntent", token=token)
         assert result["response"].get("shouldEndSession", True) is True and "reprompt" not in result["response"]
@@ -156,24 +178,27 @@ def test_stopping_during_pending(show, action):
     show.reply(q, "Late")
     assert show.send(token=token, args=["poll"])["response"] == {}
     if action in ("cancel", "stop"):
-        assert show.queued()[0]["cancel"] == q["request_id"] and not show.pending()
+        cancel, = show.queued()
+        assert cancel["cancel"] == q["request_id"] and not show.pending()
+        assert_listening(show.send("LaunchRequest", new=True), screen=True)
     else:
         assert not show.queued() and speech(show.send(name="Continue_Intent")) == "Late"
 
 
-def test_close_while_waiting_wins(show, monkeypatch):
+@pytest.mark.parametrize("action", ["stop", "close"])
+def test_tap_while_answer_is_being_read_wins(show, monkeypatch, action):
     token = directive(show.send())["token"]
     q, = show.queued()
     show.reply(q, "Late")
     lookup = show.handler._replies
 
     def race(*args):
-        show.send(token=token, args=["close"])
+        show.send(token=token, args=[action])
         return lookup(*args)
 
     monkeypatch.setattr(show.handler, "_replies", race)
     assert show.send(token=token, args=["poll"])["response"] == {}
-    assert show.pending()
+    assert bool(show.pending()) == (action == "close")
 
 
 @pytest.fixture
@@ -462,18 +487,44 @@ def complete(show, text):
     return show.send(token=directive(pending)["token"], args=["poll"])
 
 
+def test_waveform_cancels_only_current_turn_and_restores_controls(show):
+    complete(show, "Earlier")
+    show.send(query="the time")
+    older, = show.queued()
+    token = directive(show.send(query="the forecast"))["token"]
+    target, = show.queued()
+    ready = show.send(token=token, args=["stop"], attributes={"told": "News"})
+    assert set(ready["response"]) == {"directives"}
+    assert ready["sessionAttributes"] == {"told": "News"}
+    prior, = turns(ready)
+    assert prior["answer"] == "Earlier"
+    assert not directive(ready)["document"]["onMount"]
+    assert show.pending() == ["what's the time"]
+    cancel, = show.queued()
+    assert cancel["cancel"] == target["request_id"]
+    show.reply(target, "Too late")
+    fresh = directive(ready)["token"]
+    for stale in (token, fresh):
+        assert show.send(token=stale, args=["poll"])["response"] == {}
+    assert speech(show.send(token=fresh, args=["repeat", prior["ref"]])) == "Earlier"
+    assert_listening(show.send(token=fresh, args=["ask"]))
+    show.reply(older, "Noon")
+    assert speech(show.send(name="Continue_Intent")) == "Noon"
+    assert not show.pending() and not show.queued()
+
+
 def test_header_ask_on_welcome_and_ready_is_scoped_and_listens(show):
     result = show.send("LaunchRequest", new=True)
     token = directive(result)["token"]
     ask = show.send(token=token, args=["ask"], request_id="tap")
-    assert speech(ask) == show.handler.ASK and ask["response"]["shouldEndSession"] is False
-    assert "reprompt" in ask["response"] and "directives" not in ask["response"]
+    assert_listening(ask)
     assert show.send(token=token, args=["ask"], request_id="tap")["response"] == {}
     assert show.send(token=token, args=["stop"])["response"] == {}
     ready = complete(show, "Ready")
     assert show.send(token=token, args=["ask"])["response"] == {}
     ask = show.send(token=directive(ready)["token"], args=["ask"], attributes={"asked": True})
-    assert speech(ask) == show.handler.ASK and ask["sessionAttributes"] == {"asked": True}
+    assert_listening(ask)
+    assert ask["sessionAttributes"] == {"asked": True}
     assert not show.queued()
 
 
@@ -558,7 +609,13 @@ def test_tap_wins_over_concurrent_empty_poll(show, monkeypatch, action):
         save(state, questions, screen)
 
     monkeypatch.setattr(show.handler.Pending, "save", race)
-    assert directive(show.send(token=token, args=[action]))["commands"] == [{"type": "Finish"}]
+    result = show.send(token=token, args=[action])
+    if action == "close":
+        assert directive(result)["commands"] == [{"type": "Finish"}]
+        assert result["response"]["shouldEndSession"] is True
+    else:
+        assert set(result["response"]) == {"directives"} and not turns(result)
+        assert_listening(show.send(token=directive(result)["token"], args=["ask"]))
     show.reply(question, "Too late")
     assert show.send(token=token, args=["poll", 1])["response"] == {}
     assert bool(show.pending()) == (action == "close")
