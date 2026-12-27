@@ -260,9 +260,10 @@ def _say(text: str, *, reprompt: str = "", card: str = "", listen: bool = False)
 
 
 def _listen():
-    """Alexa expects outputSpeech to open the mic. Give it a short pause and no reprompt."""
+    """Play a short ASK Sound Library cue. Alexa can reject break-only prompts."""
+    cue = "soundbank://soundlibrary/computers/beeps_tones/beeps_tones_06"
     return {"version": "1.0", "response": {"shouldEndSession": False,
-            "outputSpeech": {"type": "SSML", "ssml": '<speak><break time="10ms"/></speak>'}}}
+            "outputSpeech": {"type": "SSML", "ssml": f'<speak><audio src="{cue}"/></speak>'}}}
 
 
 def _answer_text(reply: dict) -> str:

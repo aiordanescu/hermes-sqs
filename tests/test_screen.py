@@ -90,7 +90,11 @@ def assert_listening(result, *, screen=False):
     expected = {"outputSpeech", "shouldEndSession"}
     assert set(response) == (expected | {"directives"} if screen else expected)
     assert response["shouldEndSession"] is False
-    assert response["outputSpeech"] == {"type": "SSML", "ssml": '<speak><break time="10ms"/></speak>'}
+    assert response["outputSpeech"]["type"] == "SSML"
+    prompt = ElementTree.fromstring(response["outputSpeech"]["ssml"])
+    assert prompt.tag == "speak" and not "".join(prompt.itertext()).strip()
+    cue, = prompt
+    assert cue.tag == "audio" and cue.attrib == {"src": "soundbank://soundlibrary/computers/beeps_tones/beeps_tones_06"}
 
 
 def test_plain_voice_launch_listens_once_without_a_greeting(show):

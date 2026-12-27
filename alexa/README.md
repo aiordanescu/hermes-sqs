@@ -15,7 +15,7 @@ Nothing at home has to be reachable from the internet.
 ## How it behaves
 
 - **Ways in:** "Alexa, open Hermes" and then your question, "Alexa, open Hermes and tell me a joke", or "Alexa, ask Hermes ...".
-  A plain launch goes straight to listening, with no greeting or reprompt. Pending answers and messages still play.
+  A plain launch plays a short tone and listens, with no greeting or reprompt. Pending answers and messages still play.
   Alexa decides on its own which skill to call, and sometimes one of these works while another never reaches the skill. The
   Lambda's log shows what arrived; the simulator can report a failure for a question that was answered.
 - **Quick answers** are spoken right away.
@@ -46,7 +46,7 @@ After a quick or delayed answer, Alexa listens for a follow-up for a few seconds
 window without a spoken reminder.
 
 - Tap the name or logo at the top left to ask a question on the welcome screen or after a reply.
-  Alexa listens immediately without a spoken prompt or moving the conversation.
+  Alexa plays the same short tone and listens without moving the conversation.
 - Scroll through the conversation and tap the small waveform beside an answer to hear just that reply again.
   This also works while you wait for a new answer.
 - Tap the animated waveform at the bottom to cancel only the displayed question. The screen returns to
