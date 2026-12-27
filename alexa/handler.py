@@ -5,7 +5,7 @@ question or opening the skill again reads it out. The list of open questions is 
 ``pending:<user>``, the current conversation under ``talk:<user>``; a request_id can't hold a colon, so they never clash.
 Messages the agent sent on its own wait under ``inbox:all``, where notify.py puts them. Opening the skill reads them out.
 
-Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION (optional).
+Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION and IDLE_MINUTES (optional).
 What people say is never logged.
 Session handling follows hermes-for-alexa (MIT, see LICENSE).
 """
@@ -22,6 +22,8 @@ import uuid
 import boto3
 from botocore.config import Config
 
+from alexa.apl import apl_directive
+
 logger = logging.getLogger("hermes_alexa")
 logger.setLevel(logging.INFO)
 
@@ -31,6 +33,14 @@ POLL_SECONDS = 0.2
 EXPIRE_SECONDS = 300  # a request nobody picked up by then is never run
 REMEMBER_SECONDS = 3600  # how long an unread answer can be asked for
 MAX_PENDING = 5
+APL = "Alexa.Presentation.APL"
+IDLE_MINUTES = int(os.environ.get("IDLE_MINUTES", "10"))
+SCREEN_SECONDS = 120
+SCREEN_DELAY_MS = 1500
+SCREEN_WAIT = 2.0
+MAX_CHECKS = 36
+CHECK_LATER = "This is taking longer. Ask me what did you find to check again."
+EMPTY = {"version": "1.0", "response": {}}
 INBOX = "inbox:all"
 MAX_INBOX_SPEECH = 5000  # what is longer comes in parts
 MAX_TOLD = 2000  # how much of a message goes along with the next question
@@ -115,7 +125,7 @@ def _send(user: str, text: str, told: str = "") -> dict:
     """Queue one question. A retry that sends it twice is harmless: the plugin runs a request_id once.
     ``told`` is what the skill just read out from the inbox: another conversation wrote it, so this one needs it."""
     now = int(time.time())
-    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:200], "conversation": _conversation(user)}
+    question = {"id": uuid.uuid4().hex, "asked": now, "text": text[:1000], "conversation": _conversation(user)}
     if told:
         text += f"\n\n(Right before this, they heard this message, sent by you earlier: {told})"
     sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({
@@ -150,19 +160,52 @@ def _wait(questions: list, wanted: list, deadline: float) -> dict:
         time.sleep(POLL_SECONDS)
 
 
-def _load_pending(user: str) -> list:
-    item = dynamodb.Table(os.environ["REPLY_TABLE"]).get_item(
-        Key={"request_id": "pending:" + user}, ConsistentRead=True).get("Item", {})
-    return [q for q in item.get("questions", []) if time.time() - int(q["asked"]) < REMEMBER_SECONDS]
+class Pending:
+    """One revision covers both the pending list and the document that can claim its answer.
+
+    The same compare-and-swap protects a spoken follow-up racing a touch or a delayed poll.
+    Keep the revision even on an empty list so an older writer can't revive a closed screen.
+    """
+
+    def __init__(self, user):
+        self.table = dynamodb.Table(os.environ["REPLY_TABLE"])
+        self.key = "pending:" + user
+        self.load()
+
+    def load(self):
+        item = self.table.get_item(Key={"request_id": self.key}, ConsistentRead=True).get("Item", {})
+        self.questions = [q for q in item.get("questions", []) if time.time() - int(q["asked"]) < REMEMBER_SECONDS]
+        self.screen = item.get("screen", {})
+        self.revision = item.get("revision")
+
+    def save(self, questions, screen=None):
+        revision = uuid.uuid4().hex
+        item = {"request_id": self.key, "questions": questions[-MAX_PENDING:], "revision": revision,
+                "ttl": int(time.time()) + REMEMBER_SECONDS}
+        if screen:
+            item["screen"] = screen
+        check = ({"ConditionExpression": "revision = :rev", "ExpressionAttributeValues": {":rev": self.revision}}
+                 if self.revision else {"ConditionExpression": "attribute_not_exists(revision)"})
+        self.table.put_item(Item=item, **check)
+        self.questions, self.revision, self.screen = item["questions"], revision, screen or {}
+
+    def add(self, question):
+        # A concurrent poll may have finished while SQS accepted the new question.
+        for attempt in range(3):
+            try:
+                self.save([*self.questions, question])
+                return
+            except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+                self.load()
+        raise RuntimeError("busy")
 
 
-def _save_pending(user: str, questions: list) -> None:
-    table, key = dynamodb.Table(os.environ["REPLY_TABLE"]), "pending:" + user
-    if questions:
-        table.put_item(Item={"request_id": key, "questions": questions[-MAX_PENDING:],
-                             "ttl": int(time.time()) + REMEMBER_SECONDS})
-    else:
-        table.delete_item(Key={"request_id": key})
+def _claim(request_id):
+    """Alexa may retry a request. Never enqueue, cancel or repeat twice for the same id."""
+    key = "talk:request:" + hashlib.sha256(request_id.encode()).hexdigest()
+    dynamodb.Table(os.environ["REPLY_TABLE"]).put_item(
+        Item={"request_id": key, "ttl": int(time.time()) + REMEMBER_SECONDS},
+        ConditionExpression="attribute_not_exists(request_id)")
 
 
 def _take_messages() -> str:
@@ -198,55 +241,200 @@ def _ssml(text: str) -> str:
     out, size = [], 0
     for char in _XML_BAD_RE.sub("", _URL_RE.sub("a link", text)):
         char = html.escape(char, quote=False)
-        size += len(char)
+        size += 2 if ord(char[0]) > 65535 else len(char)
         if size > MAX_SPEECH:
             break
         out.append(char)
     return f"<speak>{''.join(out)}</speak>"
 
 
-def _say(text: str, *, reprompt: str = "", card: str = "") -> dict:
-    """Speak. With a ``reprompt`` the microphone opens for the next question; without one the skill ends."""
-    response = {"outputSpeech": {"type": "SSML", "ssml": _ssml(text)}, "shouldEndSession": not reprompt}
+def _say(text: str, *, reprompt: str = "", card: str = "", listen: bool = False) -> dict:
+    """Listen once when requested. A reprompt also gives the user a second chance to respond."""
+    response = {"outputSpeech": {"type": "SSML", "ssml": _ssml(text)}, "shouldEndSession": not (listen or reprompt)}
     if reprompt:
         response["reprompt"] = {"outputSpeech": {"type": "SSML", "ssml": _ssml(reprompt)}}
     if card:  # the Alexa app and Echos with a screen show it, links included
-        response["card"] = {"type": "Simple", "title": os.environ.get("ASSISTANT_NAME", "Assistant"),
-                            "content": card[:7000]}
+        title = os.environ.get("ASSISTANT_NAME", "Assistant")[:128]
+        content = _XML_BAD_RE.sub("", card).encode("utf-16-le")[:15000].decode("utf-16-le", "ignore")
+        response["card"] = {"type": "Simple", "title": title, "content": content}
     return {"version": "1.0", "response": response}
 
 
 def _answer_text(reply: dict) -> str:
     if reply.get("status") == "ok":
-        return str(reply.get("text", ""))
+        return _XML_BAD_RE.sub("", str(reply.get("text") or "")) or FAILED["empty_reply"]
     return FAILED.get((reply.get("error") or {}).get("code", ""), FAILED_OTHERWISE)
 
 
-def _speak_ready(user: str, before: list, questions: list, replies: dict, *, one_shot: bool = False,
+def _screen_answer(text, reply):
+    """One listening window after a successful answer, without a spoken reminder on silence."""
+    completed = reply.get("status") == "ok" and bool(_XML_BAD_RE.sub("", str(reply.get("text") or "")).strip())
+    return _say(text, card=text, listen=completed)
+
+
+def _speak_ready(state, owner, turns, questions, replies, *, one_shot=False,
                  messages: str = "") -> dict:
     """Speak every answer that is in, then ``messages``, and remember the questions that have no answer yet."""
     ready = [q for q in questions if q["id"] in replies]
     waiting = [q for q in questions if q["id"] not in replies]
-    if waiting != before:
-        _save_pending(user, waiting)
     parts = []
     for question in ready:
         answer = _answer_text(replies[question["id"]])
+        turns.append({"question": question["text"], "answer": answer[:MAX_SPEECH]})
         # Say which question it belongs to when it is not plainly the last one.
         parts.append(answer if len(questions) == 1 or question is questions[-1]
                      else f"You asked: {question['text']}. {answer}")
     answers = "\n".join([*parts, messages] if messages else parts)
+    if messages:
+        turns.append({"question": "", "answer": messages[:MAX_SPEECH]})
     attributes = {"told": messages[:MAX_TOLD]} if messages else {}
     if waiting:
         late = time.time() - int(waiting[-1]["asked"]) > EXPIRE_SECONDS
         status = NO_ANSWER_YET if late else WORKING
-        return {**_say(f"{answers}\n{status}" if answers else status, reprompt=ANYTHING_ELSE, card=answers),
-                "sessionAttributes": attributes}
-    response = _say(answers, card=answers,
-                    reprompt="" if one_shot and not answers.rstrip().endswith("?") else ANYTHING_ELSE)
+        target = waiting[-1] if not late and waiting[-1] == questions[-1] else None
+        if target:
+            turns.append({"question": target["text"], "answer": ""})
+        # A thinking document suppresses its voice fallback's reprompt in _render.
+        result = _say(f"{answers}\n{status}" if answers else status, card=answers,
+                      reprompt=ANYTHING_ELSE if not owner or target else "")
+        result["sessionAttributes"] = attributes
+        return _show(state, owner, turns, result, waiting, target)
+    if owner and ready and not messages:
+        response = _screen_answer(answers, replies[ready[-1]["id"]])
+    else:
+        response = _say(answers, card=answers,
+                        reprompt="" if one_shot and not answers.rstrip().endswith("?") else ANYTHING_ELSE)
     # "No" then answers the question; otherwise it means there is nothing else.
     response["sessionAttributes"] = {"asked": answers.rstrip().endswith("?"), **attributes}
-    return response
+    return _show(state, owner, turns, response, waiting)
+
+
+# -- APL ----------------------------------------------------------------------
+
+
+def _owner(event, skill, user_id):
+    """Bind the presentation to this session even when voice conversations are shared."""
+    device = event["context"]["System"].get("device") or {}
+    session_id = (event.get("session") or {}).get("sessionId")
+    if not device.get("deviceId") or not session_id:
+        return ""
+    return hashlib.sha256(json.dumps([skill, user_id, device["deviceId"], session_id]).encode()).hexdigest()
+
+
+def _supported(event):
+    device = event["context"]["System"]["device"]
+    apl = (device.get("supportedInterfaces") or {}).get(APL) or {}
+    version = str((apl.get("runtime") or {}).get("maxVersion", ""))
+    view = event["context"].get("Viewport") or {}
+    width = view.get("currentPixelWidth") or view.get("pixelWidth", 0)
+    height = view.get("currentPixelHeight") or view.get("pixelHeight", 0)
+    return (event["request"].get("requestId") and re.fullmatch(r"\d{1,4}\.\d{1,3}", version)
+            and tuple(map(int, version.split("."))) >= (1, 8) and view.get("shape") == "RECTANGLE"
+            and view.get("mode", "HUB") == "HUB" and isinstance(width, (float, int))
+            and isinstance(height, (float, int)) and width > height > 0)
+
+
+def _commands(token, *commands):
+    return {"type": APL + ".ExecuteCommands", "token": token, "commands": list(commands)}
+
+
+def _render(result, screen):
+    # Use the larger ASCII-escaped wire representation, including the card, attributes and SSML.
+    # Discard old turns first. Long speech and links on the app card survive display truncation.
+    turns = list(screen["turns"])
+    while True:
+        thinking = bool(screen.get("target"))
+        directive = apl_directive(token=screen["token"], turns=turns, thinking=thinking,
+                                  poll_ms=SCREEN_DELAY_MS if thinking else 0, idle_minutes=IDLE_MINUTES,
+                                  title=os.environ.get("ASSISTANT_NAME", "Assistant")[:128])
+        response = dict(result["response"], directives=[directive])
+        if thinking or response.get("shouldEndSession"):
+            # Omitted: leave the screen active without opening the microphone.
+            response.pop("shouldEndSession", None)
+            response.pop("reprompt", None)
+        rendered = dict(result, response=response)
+        if len(json.dumps(rendered).encode()) <= 118_000:
+            return rendered
+        if len(turns) > 1:
+            turns.pop(0)
+        elif turns and len(turns[0]["answer"]) > 100:
+            answer = turns[0]["answer"]
+            turns[0] = dict(turns[0], answer=answer[:len(answer) // 2] + "…")
+        elif "card" in result["response"]:
+            result["response"].pop("card")
+        else:
+            raise ValueError("APL response too large")
+
+
+def _show(state, owner, turns, result, waiting, target=None):
+    if owner:
+        screen = {"token": uuid.uuid4().hex, "owner": owner, "turns": turns[-4:],
+                  "until": int(time.time()) + IDLE_MINUTES * 60}
+        if target:
+            screen.update(target=target["id"], step=0, deadline=min(int(time.time()) + SCREEN_SECONDS,
+                                                                  int(target["asked"]) + EXPIRE_SECONDS))
+        try:
+            rendered = _render(result, screen)
+        except Exception as exc:  # noqa: BLE001 - rendering must never break the audio fallback
+            logger.warning("screen unavailable: %s", type(exc).__name__)
+        else:
+            state.save(waiting, screen)
+            return rendered
+    if state.screen or waiting != state.questions:
+        state.save(waiting)
+    return result
+
+
+def _screen_event(event, owner, state, deadline):
+    request, screen = event["request"], state.screen
+    args = request.get("arguments")
+    token = request.get("token")
+    if (not owner or owner != screen.get("owner") or not token or token != screen["token"]
+            or (event["context"].get(APL) or {}).get("token") != token or request.get("presentationUri")
+            or event["session"].get("new") or time.time() >= screen["until"] or not isinstance(args, list)):
+        return EMPTY, "stale screen"
+    turns = screen["turns"]
+    target = next((q for q in state.questions if q["id"] == screen.get("target")), None)
+    if args == ["close"] or args == ["stop"]:
+        remaining = state.questions
+        if args == ["stop"] and target:
+            remaining = [q for q in remaining if q != target]
+        state.save(remaining)
+        if args == ["stop"] and target:
+            _cancel([target])
+        return {"version": "1.0", "response": {"shouldEndSession": True,
+                "directives": [_commands(token, {"type": "Finish"})]}}, "closed"
+    if not target and (args == ["ask"] or (args == ["repeat"] and turns and turns[-1]["answer"])):
+        _claim(request["requestId"])
+        text = ASK if args == ["ask"] else turns[-1]["answer"]
+        result = _say(text, reprompt=ASK)
+        result["sessionAttributes"] = event["session"].get("attributes") or {}
+        return _show(state, owner, turns, result, state.questions), "screen action"
+    if not target or args != (["poll", int(screen["step"])] if screen["step"] else ["poll"]):
+        return EMPTY, "ignored screen event"
+    if time.time() >= screen["deadline"]:
+        return EMPTY, "expired screen event"
+    replies = _wait([target], [target], min(deadline, time.monotonic() + SCREEN_WAIT))
+    if time.time() >= min(screen["deadline"], screen["until"]):
+        return EMPTY, "expired screen event"
+    if target["id"] in replies:
+        if replies[target["id"]].get("conversation_id") != target["conversation"]:
+            return EMPTY, "unrelated answer"
+        answer = _answer_text(replies[target["id"]])
+        turns = [*turns[:-1], {"question": target["text"], "answer": answer[:MAX_SPEECH]}]
+        remaining = [q for q in state.questions if q != target]
+        result = _screen_answer(answer, replies[target["id"]])
+        result["sessionAttributes"] = {"asked": answer.rstrip().endswith("?")}
+        return _show(state, owner, turns, result, remaining), "screen answered"
+    step = int(screen["step"]) + 1
+    if step >= MAX_CHECKS or time.time() + SCREEN_WAIT + 2 >= screen["deadline"]:
+        turns = [*turns[:-1], {"question": target["text"], "answer": CHECK_LATER}]
+        return _show(state, owner, turns, _say(CHECK_LATER), state.questions), "screen timed out"
+    # Reuse the mounted document. Each command can advance the state exactly once.
+    state.save(state.questions, dict(screen, step=step))
+    check = {"type": "Sequential", "sequencer": "replyPoll", "delay": SCREEN_DELAY_MS, "commands": [
+        {"type": "SendEvent", "when": "${displayState == 'foreground'}", "arguments": ["poll", step]}]}
+    return {"version": "1.0", "response": {"directives": [_commands(token, check)]}}, "checking"
 
 
 # -- Requests -----------------------------------------------------------------
@@ -274,57 +462,85 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
 
     kind, intent = request["type"], request.get("intent") or {}
     name, text = intent.get("name", ""), _spoken_text(intent)
-    if kind == "SessionEndedRequest":
-        error = (request.get("error") or {}).get("type", "")
-        return {"version": "1.0", "response": {}}, f"session ended {request.get('reason', '')} {error}".strip()
     if kind == "AlexaSkillEvent.ProactiveSubscriptionChanged":  # the only sign that notify.py reaches anybody
         on = (request.get("body") or {}).get("subscriptions")
         return {"version": "1.0", "response": {}}, f"notifications turned {'on' if on else 'off'} in the Alexa app"
-    user_id = (system.get("user") or session.get("user") or {})["userId"]
-    # Amazon gives the same person another id in every skill, so several names need a fixed conversation to share one.
-    user = os.environ.get("CONVERSATION") or "alexa-" + hashlib.sha256(user_id.encode()).hexdigest()[:16]
+    users = {(part.get("user") or {}).get("userId") for part in (system, session)} - {None}
+    user_id = next(iter(users)) if len(users) == 1 else None
+    user = os.environ.get("CONVERSATION") or "alexa-" + hashlib.sha256((user_id or "").encode()).hexdigest()[:16]
+    owner = _owner(event, next(iter(ids)), user_id) if user_id and system else ""
+    if kind == "SessionEndedRequest":
+        if owner:
+            state = Pending(user)
+            if state.screen.get("owner") == owner:
+                state.save(state.questions)
+        error = (request.get("error") or {}).get("type", "")
+        return EMPTY, f"session ended {request.get('reason', '')} {error}".strip()
+    if not user_id or kind not in ("LaunchRequest", "IntentRequest", APL + ".UserEvent"):
+        return EMPTY, "ignored"
+    if owner and not _supported(event):
+        owner = ""
+    if kind == APL + ".UserEvent":
+        if not owner:
+            return EMPTY, "unsupported screen"
+        return _screen_event(event, owner, Pending(user), deadline)
 
+    if (system.get("device") or {}).get("deviceId") and request.get("requestId"):
+        _claim(request["requestId"])
+    state = Pending(user)
+    pending = state.questions
+    turns = []
+    if owner and owner == state.screen.get("owner") and time.time() < state.screen["until"]:
+        turns = [t for t in state.screen["turns"] if t["answer"]]
+    active_token = state.screen.get("token") if owner and state.screen.get("owner") == owner else None
+    if state.screen:  # supersede any outstanding automatic check before waiting for voice
+        state.save(pending)
     if name in _STOP_INTENTS:
-        return _say("Goodbye."), "stop"
+        result = _say("Goodbye.")
+        if active_token and (event["context"].get(APL) or {}).get("token") == active_token:
+            result["response"]["directives"] = [_commands(active_token, {"type": "Finish"})]
+        return result, "stop"
     if name == "AMAZON.HelpIntent":
-        return _say(HELP, reprompt=ASK), "help"
+        return _show(state, owner, turns, _say(HELP, reprompt=ASK), pending), "help"
     if name in ("AMAZON.YesIntent", "AMAZON.NoIntent"):
         if not (session.get("attributes") or {}).get("asked"):
-            return (_say(ASK, reprompt=ASK), "yes") if name == "AMAZON.YesIntent" else (_say("Goodbye."), "no")
+            if name == "AMAZON.NoIntent":
+                return _say("Goodbye."), "no"
+            return _show(state, owner, turns, _say(ASK, reprompt=ASK), pending), "yes"
         text = "yes" if name == "AMAZON.YesIntent" else "no"
 
+    if owner:
+        deadline = min(deadline, time.monotonic() + 1)
     if kind == "LaunchRequest":
-        pending = _load_pending(user)
         replies, messages = _replies(pending), _take_messages()
-        if replies or messages:
-            return (_speak_ready(user, pending, pending, replies, messages=messages),
+        if replies or messages or (owner and pending):
+            return (_speak_ready(state, owner, turns, pending, replies, messages=messages),
                     f"launch, {len(replies)} answered{', messages' if messages else ''}")
         hello = f"I'm still working on your last question. {ASK}" if pending else f"Hi. {ASK}"
-        return _say(hello, reprompt=ASK), "launch"
+        return _show(state, owner, turns, _say(hello, reprompt=ASK), pending), "launch"
 
     if name == CONTINUE_INTENT or text.lower().rstrip("?. ") in CONTINUE_SAMPLES:
-        pending, messages = _load_pending(user), _take_messages()
+        messages = _take_messages()
         if not pending and not messages:
-            return _say(NOTHING_OPEN, reprompt=ASK), "continue, nothing open"
+            return _show(state, owner, turns, _say(NOTHING_OPEN, reprompt=ASK), pending), "continue, nothing open"
         replies = _replies(pending) if messages else _wait(pending, pending, deadline)
-        return (_speak_ready(user, pending, pending, replies, messages=messages),
+        return (_speak_ready(state, owner, turns, pending, replies, messages=messages),
                 f"continue, {len(replies)}/{len(pending)} answered{', messages' if messages else ''}")
 
     if name in (CANCEL_INTENT, "AMAZON.CancelIntent") or text.lower().rstrip(". ") in CANCEL_SAMPLES:
-        pending = _load_pending(user)
         if not pending:
             return _say("Goodbye."), "cancel, nothing open"
         _cancel(pending)
-        _save_pending(user, [])
-        return _say(f"{DROPPED} What else?", reprompt=ASK), f"cancel, {len(pending)} dropped"
+        state.save([])
+        result = _say(DROPPED) if owner else _say(f"{DROPPED} What else?", reprompt=ASK)
+        return _show(state, owner, turns, result, []), "cancel"
 
     if not text:
-        return _say(NOT_UNDERSTOOD, reprompt=ASK), f"not understood ({name or kind})"
+        return _show(state, owner, turns, _say(NOT_UNDERSTOOD, reprompt=ASK), pending), "not understood"
     question = _send(user, text, str((session.get("attributes") or {}).get("told", "")))
-    pending = _load_pending(user)
-    questions = [*pending, question]
-    replies = _wait(questions, [question], deadline)
-    return (_speak_ready(user, pending, questions, replies, one_shot=bool(session.get("new"))),
+    state.add(question)
+    replies = _wait(state.questions, [question], deadline)
+    return (_speak_ready(state, owner, turns, state.questions, replies, one_shot=bool(session.get("new"))),
             "answered" if question["id"] in replies else "still working")
 
 
@@ -333,10 +549,13 @@ def lambda_handler(event, context):
     left = context.get_remaining_time_in_millis() / 1000 - SPARE_SECONDS
     try:
         response, status = _handle(event, start + min(WAIT_SECONDS, left))
+    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+        response, status = EMPTY, "superseded"
     except Exception as exc:  # the message could hold what was said; the type is enough to go on
         logger.error("failed: %s", type(exc).__name__)
-        response, status = _say(UNREACHABLE), "failed"
-    app = ((event.get("context") or {}).get("System") or {}).get("application") or {}
-    logger.info("%s in %d ms (skill %s)", status, (time.monotonic() - start) * 1000,
-                str(app.get("applicationId", ""))[-4:])  # tells several names apart
+        response = EMPTY if event.get("request", {}).get("type") == APL + ".UserEvent" else _say(UNREACHABLE)
+        status = "failed"
+    logger.info("%s in %d ms", status, (time.monotonic() - start) * 1000)
+    if len(json.dumps(response).encode()) > 118_000:
+        response["response"].pop("card", None)
     return response

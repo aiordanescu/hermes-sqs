@@ -12,6 +12,12 @@ Parameters:
     Type: String
     Default: Hermes
     Description: Title of the card in the Alexa app
+  IdleMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 60
+    Description: Requested screen idle timeout in minutes. The device may shorten it.
   Conversation:
     Type: String
     Default: ""
@@ -99,9 +105,9 @@ Resources:
           REPLY_TABLE: !Ref Replies
           ASSISTANT_NAME: !Ref AssistantName
           CONVERSATION: !Ref Conversation
+          IDLE_MINUTES: !Ref IdleMinutes
       Code:
-        ZipFile: |
-          @handler@
+        ZipFile: @handler@
 
   Fn::ForEach::SkillPermissions:
     - Id

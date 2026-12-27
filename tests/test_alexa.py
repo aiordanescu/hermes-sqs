@@ -336,7 +336,7 @@ def test_the_model_and_the_handler_agree(skill):
 def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
     build = load("build")
     monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler"])
-    for name in ("handler.py", "notify.py", "template.yaml"):
+    for name in ("handler.py", "apl.py", "notify.py", "template.yaml"):
         (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
     monkeypatch.setattr(build, "HERE", tmp_path)
     build.main()
@@ -350,7 +350,7 @@ def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
 def test_several_names_make_one_package_each(tmp_path, monkeypatch):
     build = load("build")
     monkeypatch.setattr("sys.argv", ["build.py", "--name", "Jarvis", "--say", "My Butler", "jarvis"])
-    for name in ("handler.py", "notify.py", "template.yaml"):
+    for name in ("handler.py", "apl.py", "notify.py", "template.yaml"):
         (tmp_path / name).write_text((ROOT / "alexa" / name).read_text())
     monkeypatch.setattr(build, "HERE", tmp_path)
     build.main()
@@ -363,11 +363,12 @@ def test_the_template_carries_the_handler():
     build = load("build")
     text = build.template()
     assert "@handler@" not in text and len(text.encode()) < 51_200  # CloudFormation's limit without S3
-    for name, after in (("handler", "Fn::ForEach::SkillPermissions:"), ("notify", "NotifySource:")):
-        assert f"@{name}@" not in text
-        code = text.split("ZipFile: |\n")[1 if name == "handler" else 2].split(f"\n  {after}", 1)[0]
-        lines = [line[10:] for line in code.splitlines()]
-        assert "\n".join(lines).strip() == (ROOT / "alexa" / f"{name}.py").read_text().strip()
+    code = json.loads(text.split("ZipFile: ", 1)[1].splitlines()[0])
+    assert (ROOT / "alexa" / "apl.py").read_text() in code
+    assert "from alexa.apl" not in code
+    compile(code, "index.py", "exec")
+    notify = text.split("ZipFile: |\n")[1].split("\n  NotifySource:", 1)[0]
+    assert "\n".join(line[10:] for line in notify.splitlines()).strip() == (ROOT / "alexa/notify.py").read_text().strip()
 
 
 @pytest.fixture

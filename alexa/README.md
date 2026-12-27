@@ -18,7 +18,7 @@ Nothing at home has to be reachable from the internet.
   Alexa decides on its own which skill to call, and sometimes one of these works while another never reaches the skill. The
   Lambda's log shows what arrived; the simulator can report a failure for a question that was answered.
 - **Quick answers** are spoken right away.
-- **Slow answers:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
+- **Slow answers on audio-only devices:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
   It can't start talking on its own, but it can [leave you a message](#messages-from-the-agent).
 - **Taking too long?** After "Still thinking", say "cancel", "never mind", "drop it", "scratch that", "stand down" or "abort
@@ -35,6 +35,31 @@ me"). A catch-all takes many other sentences ("weather tomorrow"). If one isn't 
 
 A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
 leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
+
+### Conversation screen
+
+Rectangular landscape Echo displays with [APL 1.8 or later](https://developer.amazon.com/en-US/docs/alexa/alexa-presentation-language/apl-interface.html)
+show a welcome screen, then up to four recent turns from the current session. Other devices keep the voice flow.
+After a quick or delayed answer, Alexa listens for a follow-up for a few seconds. Silence ends that listening
+window without a spoken reminder. **Repeat** reads the last answer and **Ask another** opens the microphone.
+**Close** leaves an unanswered question available for later. The **Stop** button cancels the displayed question.
+Saying “stop” still just closes the skill.
+
+If the answer takes longer than a second, the screen shows an animated waiting view. While that document is in the
+foreground, a delayed event checks the reply table for up to two seconds. When needed the skill schedules another
+check on the same document. The first ready answer is spoken and displayed once. Checks stop after at most 36 events
+or two minutes. A completed or idle document sends no timers to the skill. If Alexa closes the session, interrupts a
+check, or the device doesn't send the event, use “what did you find” or open the skill again.
+
+Set the stack parameter `IdleMinutes` to change the requested display time after each new answer (default 10 minutes,
+600,000 ms). [Alexa can shorten this time](https://developer.amazon.com/en-US/docs/alexa/alexa-presentation-language/apl-document.html).
+The display timeout doesn't keep the microphone open or change the agent conversation timeout.
+
+For an existing development skill, deploy the updated stack first. Add only the generated
+`ALEXA_PRESENTATION_APL` entry to the current development manifest's `apis.custom.interfaces` array.
+Preserve all other manifest fields, the interaction model and the skill's enablement. No extra AWS permissions are
+required. To roll back, restore the prior development manifest and the previous stack template, retaining the
+existing parameters.
 
 ### Messages from the agent
 
@@ -159,4 +184,6 @@ and `aws ssm delete-parameter --name /hermes-sqs/skill-client`.
 ## Privacy
 
 What you say, and the answers, pass through Amazon. They are in the queue until the gateway takes them, and in the table for
-a day. The agent's own messages stay in the table until you have heard them, for a week at most. The Lambda's log has outcomes and timings only. The skill's id is checked on every request.
+a day. The agent's own messages stay in the table until you have heard them, for a week at most. The pending list
+also stores the current screen's recent turns and a random document token until the session ends or the record
+expires (one hour). The Lambda's log has outcomes and timings only. The skill's id is checked on every request.

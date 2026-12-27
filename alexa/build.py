@@ -38,12 +38,38 @@ def constants() -> dict:
     return values
 
 
+def skill_code() -> str:
+    """Keep the inline template below CloudFormation's 51,200-byte direct upload limit.
+
+    Drop comments and docstrings from the handler only. Embed the native renderer verbatim
+    in place of the local import. A JSON string is also a YAML scalar, without per-line padding.
+    """
+    tree = ast.parse((HERE / "handler.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
+            del node.body[0]
+    source = ast.unparse(tree)
+    marker = "from alexa.apl import apl_directive"
+    if source.count(marker) != 1:
+        raise ValueError("Missing renderer import")
+    return source.replace(marker, (HERE / "apl.py").read_text()) + "\n"
+
+
 def template() -> str:
-    text = (HERE / "template.yaml").read_text()
-    for name in ("handler", "notify"):
-        code = textwrap.indent((HERE / f"{name}.py").read_text(), " " * 10)
-        text = text.replace(" " * 10 + f"@{name}@\n", code)
+    text = (HERE / "template.yaml").read_text().replace("@handler@", json.dumps(skill_code()))
+    notify = textwrap.indent((HERE / "notify.py").read_text(), " " * 10)
+    text = text.replace(" " * 10 + "@notify@\n", notify)
+    if len(text.encode()) > 51_200:
+        raise ValueError("Template too large for a direct CloudFormation upload")
     return text
+
+
+def apl_interface() -> dict:
+    """Amazon's Hub Landscape Small, Medium, Large and Extra Large profiles."""
+    return {"type": "ALEXA_PRESENTATION_APL", "supportedViewports": [
+        {"mode": "HUB", "shape": "RECTANGLE", "minWidth": w, "maxWidth": w2, "minHeight": h, "maxHeight": h2}
+        for w, w2, h, h2 in [(960, 1279, 100, 599), (960, 1279, 600, 959),
+                             (1280, 1920, 600, 1279), (1920, 2560, 960, 1279)]]}
 
 
 def interaction_model(spoken: str, others: list | tuple = ()) -> dict:
@@ -89,7 +115,8 @@ def manifest(name: str, spoken: str, lambda_arn: str, notify: bool = False) -> d
             "distributionMode": "PUBLIC",
             "category": "ORGANIZERS_AND_ASSISTANTS",
             "testingInstructions": "Personal skill, not submitted for certification."},
-        "apis": {"custom": {"endpoint": {"uri": lambda_arn}} if lambda_arn else {}},
+        "apis": {"custom": {"interfaces": [apl_interface()],
+                            **({"endpoint": {"uri": lambda_arn}} if lambda_arn else {})}},
         "privacyAndCompliance": {
             "allowsPurchases": False, "usesPersonalInfo": False, "isChildDirected": False,
             "isExportCompliant": True, "containsAds": False}}}
