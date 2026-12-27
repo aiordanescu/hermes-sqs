@@ -15,10 +15,16 @@ Nothing at home has to be reachable from the internet.
 ## How it behaves
 
 - **Ways in:** "Alexa, open Hermes" and then your question, "Alexa, open Hermes and tell me a joke", or "Alexa, ask Hermes ...".
-  A plain launch plays a short tone and listens, with no greeting or reprompt. Pending answers and messages still play.
+  A plain launch plays a [short sound](#a-listening-sound-of-your-own) and listens, with no greeting or reprompt. Pending
+  answers and messages still play.
   Alexa decides on its own which skill to call, and sometimes one of these works while another never reaches the skill. The
   Lambda's log shows what arrived; the simulator can report a failure for a question that was answered.
-- **Quick answers** are spoken right away.
+- **Quick answers** are spoken right away. In an open conversation Alexa then listens again, without a prompt.
+- **Free replies:** whenever the skill opens the microphone, it asks Alexa for a free-form reply
+  ([`Dialog.ElicitSlot`](https://developer.amazon.com/en-US/docs/alexa/custom-skills/dialog-interface-reference.html#elicitslot)
+  with an `AMAZON.SearchQuery` slot). "Paris" or "the second one" is enough. This is not dictation: Alexa still cuts long
+  replies short and mishears some.
+- **Not understood:** the sound plays again and Alexa listens again, twice at most. Then the microphone closes without a word.
 - **Slow answers on audio-only devices:** Alexa waits about 8 seconds. After 6.5 the skill says "Still thinking". Say "what did you
   find" or ask something else, and it reads out what has come in since. It keeps an unread answer for an hour.
   It can't start talking on its own, but it can [leave you a message](#messages-from-the-agent).
@@ -33,7 +39,8 @@ Nothing at home has to be reachable from the internet.
 - The answer also appears as a card in the Alexa app and on Echos with a screen, links included.
 
 Alexa passes free speech on only after a known first word, so the skill knows about 150 of them ("what", "turn", "remind
-me"). A catch-all takes many other sentences ("weather tomorrow"). If one isn't understood, start it with "ask".
+me"). A catch-all takes many other sentences ("weather tomorrow"). If one isn't understood, start it with "ask". This
+matters most in "Alexa, ask Hermes ...": replies in an open conversation don't need a known first word.
 
 A fast model with little reasoning makes the difference between an answer and "Still thinking". To give Alexa its own and
 leave the gateway's default alone, see "A model of its own" in the [README](../README.md#a-model-of-its-own).
@@ -46,7 +53,7 @@ After a quick or delayed answer, Alexa listens for a follow-up for a few seconds
 window without a spoken reminder.
 
 - Tap the name or logo at the top left to ask a question on the welcome screen or after a reply.
-  Alexa plays the same short tone and listens without moving the conversation.
+  Alexa plays the same short sound and listens without moving the conversation.
 - Scroll through the conversation and tap the small waveform beside an answer to hear just that reply again.
   This also works while you wait for a new answer.
 - Tap the animated waveform at the bottom to cancel only the displayed question. The screen returns to
@@ -67,9 +74,36 @@ or interrupt the session. Say “what did you find” or open the skill again to
 
 For an existing development skill, deploy the updated stack first. Add only the generated
 `ALEXA_PRESENTATION_APL` entry to the current development manifest's `apis.custom.interfaces` array.
-Preserve all other manifest fields, the interaction model and the skill's enablement. No extra AWS permissions are
-required. To roll back, restore the prior development manifest and the previous stack template, retaining the
-existing parameters.
+Preserve all other manifest fields and the skill's enablement. No extra AWS permissions are required. To roll back,
+restore the prior development manifest and the previous stack template, retaining the existing parameters.
+
+### Updating an older skill
+
+Free replies need the dialog model that `build.py` writes since 2026-12-27. Without it, Alexa rejects the Lambda's
+answers. Update the voice model first and wait until it is built, then deploy the stack. To go back, do it in reverse.
+
+```sh
+ask smapi set-interaction-model --skill-id <id> --stage development --locale en-US \
+  --interaction-model file:alexa/build/skill-package/interactionModels/custom/en-US.json
+ask smapi get-skill-status --skill-id <id>      # SUCCEEDED for the interaction model
+```
+
+### A listening sound of your own
+
+The sound before Alexa listens comes from Amazon's sound library. To use your own, turn a short recording into
+[what Alexa accepts](https://developer.amazon.com/en-US/docs/alexa/custom-skills/speech-synthesis-markup-language-ssml-reference.html#audio),
+a 48 kbps MP3, and put it in a private S3 bucket in the stack's region:
+
+```sh
+ffmpeg -i cue.wav -ac 2 -codec:a libmp3lame -b:a 48k -ar 24000 -write_xing 0 -map_metadata -1 cue.mp3
+aws s3api create-bucket --bucket <bucket> --create-bucket-configuration LocationConstraint=<region>
+aws s3api put-object --bucket <bucket> --key cue.mp3 --body cue.mp3 --content-type audio/mpeg
+```
+
+Leave out `--create-bucket-configuration` in us-east-1. Then deploy the stack with `CueObject=<bucket>/cue.mp3` added to
+`--parameter-overrides`. The bucket stays closed to the public: the Lambda may read this one file, and gives Alexa a signed
+link that works for five minutes. With `CueObject=` (empty) the skill goes back to Amazon's sound. Upload the file before you deploy: the
+Lambda doesn't check that it is there.
 
 ### Messages from the agent
 
@@ -188,7 +222,7 @@ fails when the browser sends more than about 7 KB of cookies.
 Now try "Alexa, ask Hermes what is seven times eight". Leave the skill in the development stage: it then works on your own
 Echos and nowhere else.
 
-To remove everything: delete the skill and the user's access keys, then `aws cloudformation delete-stack --stack-name hermes-sqs`
+To remove everything: delete your cue bucket if you made one, the skill and the user's access keys, then `aws cloudformation delete-stack --stack-name hermes-sqs`
 and `aws ssm delete-parameter --name /hermes-sqs/skill-client`.
 
 ## Privacy

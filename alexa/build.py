@@ -41,18 +41,21 @@ def constants() -> dict:
 def skill_code() -> str:
     """Keep the inline template below CloudFormation's 51,200-byte direct upload limit.
 
-    Drop comments and docstrings from the handler only. Embed the native renderer verbatim
-    in place of the local import. A JSON string is also a YAML scalar, without per-line padding.
+    Drop comments and docstrings, and put the native renderer in place of the local import.
+    A JSON string is also a YAML scalar, without per-line padding.
     """
-    tree = ast.parse((HERE / "handler.py").read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
-            del node.body[0]
-    source = ast.unparse(tree)
+    def small(name: str) -> str:
+        tree = ast.parse((HERE / name).read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
+                del node.body[0]
+        return ast.unparse(tree)
+
+    source = small("handler.py")
     marker = "from alexa.apl import apl_directive"
     if source.count(marker) != 1:
         raise ValueError("Missing renderer import")
-    return source.replace(marker, (HERE / "apl.py").read_text()) + "\n"
+    return source.replace(marker, small("apl.py")) + "\n"
 
 
 def template() -> str:
@@ -85,12 +88,24 @@ def interaction_model(spoken: str, others: list | tuple = ()) -> dict:
     intents = [{"name": f"AMAZON.{one}", "samples": []} for one in BUILT_IN]
     intents.append({"name": values["CONTINUE_INTENT"], "slots": [], "samples": list(values["CONTINUE_SAMPLES"])})
     intents.append({"name": values["CANCEL_INTENT"], "slots": [], "samples": list(values["CANCEL_SAMPLES"])})
-    intents.append(speech(values["PLAIN_INTENT"], ["ask {query}", *called]))
+    # The Lambda asks for this slot whenever it opens the microphone (Dialog.ElicitSlot). Only the reply to that
+    # may be the bare slot: the intent's own samples need words around it.
+    plain, prompt = speech(values["PLAIN_INTENT"], ["ask {query}", *called]), "Elicit.Slot.query"
+    plain["slots"][0]["samples"] = ["{query}"]
+    intents.append(plain)
     intents.append({"name": values["FREE_INTENT"], "samples": ["{sentence}"],
                     "slots": [{"name": "sentence", "type": "Free_Speech"}]})  # a slot name can have only one type
     intents += [speech(intent, [f"{lead} {{query}}"]) for intent, lead in values["LEAD_INTENTS"].items()]
-    return {"interactionModel": {"languageModel": {"invocationName": spoken, "intents": intents, "types": [
-        {"name": "Free_Speech", "values": [{"name": {"value": one}} for one in FREE_SPEECH]}]}}}
+    dialog = {"delegationStrategy": "SKILL_RESPONSE", "intents": [{
+        "name": plain["name"], "delegationStrategy": "SKILL_RESPONSE", "confirmationRequired": False, "prompts": {},
+        "slots": [{"name": "query", "type": "AMAZON.SearchQuery", "confirmationRequired": False,
+                   "elicitationRequired": True, "prompts": {"elicitation": prompt}}]}]}
+    return {"interactionModel": {
+        "languageModel": {"invocationName": spoken, "intents": intents, "types": [
+            {"name": "Free_Speech", "values": [{"name": {"value": one}} for one in FREE_SPEECH]}]},
+        "dialog": dialog,
+        # Required by the model, never spoken: the Lambda sends its own prompt every time.
+        "prompts": [{"id": prompt, "variations": [{"type": "PlainText", "value": "What would you like to know?"}]}]}}
 
 
 def manifest(name: str, spoken: str, lambda_arn: str, notify: bool = False) -> dict:

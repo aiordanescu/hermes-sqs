@@ -5,7 +5,8 @@ question or opening the skill again reads it out. The list of open questions is 
 ``pending:<user>``, the current conversation under ``talk:<user>``; a request_id can't hold a colon, so they never clash.
 Messages the agent sent on its own wait under ``inbox:all``, where notify.py puts them. Opening the skill reads them out.
 
-Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION and IDLE_MINUTES (optional).
+Environment: SKILL_ID (several with commas), QUEUE_URL, REPLY_TABLE, ASSISTANT_NAME, CONVERSATION, IDLE_MINUTES and
+CUE_OBJECT (optional).
 What people say is never logged.
 Session handling follows hermes-for-alexa (MIT, see LICENSE).
 """
@@ -42,6 +43,11 @@ MAX_INBOX_SPEECH = 5000  # what is longer comes in parts
 MAX_TOLD = 2000  # how much of a message goes along with the next question
 FRESH_SECONDS = 600  # a question after this much silence starts a new conversation, so the old one is no baggage
 MAX_SPEECH = 7500  # Alexa's limit is 8000 with the tags
+MAX_MISSES = 2  # unclear replies in a row that get another try
+# The listening cue: an MP3 in a private bucket ("bucket/key.mp3"), or else one from Amazon's sound library.
+CUE_OBJECT = os.environ.get("CUE_OBJECT", "")
+CUE_SECONDS = 300  # how long a link to the MP3 works
+DEFAULT_CUE = "soundbank://soundlibrary/computers/beeps_tones/beeps_tones_06"
 
 # Alexa passes free speech on only after a fixed first word, and leaves that word out. One intent per first
 # word lets the Lambda put it back. deploy.py builds the interaction model from this table.
@@ -77,12 +83,18 @@ CANCEL_SAMPLES = (
     "cancel the question", "cancel that question", "forget that question", "forget about it", "stop working on it",
     "stop working on that", "stop thinking")
 _STOP_INTENTS = {"AMAZON.StopIntent", "AMAZON.NavigateHomeIntent"}
+# While Alexa listens for a free-form reply, these arrive as its text instead of as Amazon's own intents.
+SPOKEN_CONTROLS = {said: f"AMAZON.{intent}Intent" for intent, all_said in {
+    "Stop": ("stop", "stop it", "exit", "quit", "goodbye", "bye", "shut up", "go home", "that's all", "i'm done"),
+    "Cancel": ("cancel", "cancel it", "never mind", "nevermind", "forget it"),
+    "Help": ("help", "help me"),
+    "Yes": ("yes", "yeah", "yep"),
+    "No": ("no", "nope", "no thanks", "no thank you")}.items() for said in all_said}
 
 ANYTHING_ELSE = "Anything else?"
 ASK = "What would you like to know?"
 HELP = ("Ask me anything, for example: what's on my calendar tomorrow. If I need more time, ask me "
         "what did you find, or say drop it. Say stop when you are done.")
-NOT_UNDERSTOOD = "Sorry, I didn't get that. Try saying it another way."
 WORKING = "Still thinking."
 NO_ANSWER_YET = "I still have no answer to that. The assistant may be offline."
 DROPPED = "Okay, dropped it."
@@ -103,6 +115,8 @@ _XML_BAD_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
 _config = Config(connect_timeout=1, read_timeout=2, retries={"mode": "standard", "max_attempts": 2})
 sqs = boto3.client("sqs", config=_config)  # made here, so a cold start pays for it before the clock runs
 dynamodb = boto3.resource("dynamodb", config=_config)
+# Links to a bucket outside us-east-1 only work with its regional address.
+s3 = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"})) if CUE_OBJECT else None
 
 
 # -- Queue and table ----------------------------------------------------------
@@ -247,9 +261,19 @@ def _ssml(text: str) -> str:
     return f"<speak>{''.join(out)}</speak>"
 
 
+def _open_mic(response: dict) -> None:
+    """Take the next words as a free-form reply. Without this, Alexa only looks for sentences that fit an intent's samples."""
+    response["shouldEndSession"] = False
+    response["directives"] = [{"type": "Dialog.ElicitSlot", "slotToElicit": "query", "updatedIntent": {
+        "name": PLAIN_INTENT, "confirmationStatus": "NONE",
+        "slots": {"query": {"name": "query", "confirmationStatus": "NONE"}}}}]
+
+
 def _say(text: str, *, reprompt: str = "", card: str = "", listen: bool = False) -> dict:
     """Listen once when requested. A reprompt also gives the user a second chance to respond."""
-    response = {"outputSpeech": {"type": "SSML", "ssml": _ssml(text)}, "shouldEndSession": not (listen or reprompt)}
+    response = {"outputSpeech": {"type": "SSML", "ssml": _ssml(text)}, "shouldEndSession": True}
+    if listen or reprompt:
+        _open_mic(response)
     if reprompt:
         response["reprompt"] = {"outputSpeech": {"type": "SSML", "ssml": _ssml(reprompt)}}
     if card:  # the Alexa app and Echos with a screen show it, links included
@@ -259,11 +283,22 @@ def _say(text: str, *, reprompt: str = "", card: str = "", listen: bool = False)
     return {"version": "1.0", "response": response}
 
 
-def _listen():
-    """Play a short ASK Sound Library cue. Alexa can reject break-only prompts."""
-    cue = "soundbank://soundlibrary/computers/beeps_tones/beeps_tones_06"
-    return {"version": "1.0", "response": {"shouldEndSession": False,
-            "outputSpeech": {"type": "SSML", "ssml": f'<speak><audio src="{cue}"/></speak>'}}}
+def _cue() -> str:
+    """Where Alexa gets the sound. The bucket stays private: the link is signed here, without a call to S3."""
+    if s3:
+        try:
+            bucket, key = CUE_OBJECT.split("/", 1)
+            return s3.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=CUE_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - a wrong setting must not cost the conversation
+            logger.warning("cue unavailable: %s", type(exc).__name__)
+    return DEFAULT_CUE
+
+
+def _listen() -> dict:
+    """Only the cue, then the microphone. Alexa can reject prompts that are nothing but a break."""
+    response = {"outputSpeech": {"type": "SSML", "ssml": f'<speak><audio src="{html.escape(_cue())}"/></speak>'}}
+    _open_mic(response)
+    return {"version": "1.0", "response": response}
 
 
 def _answer_text(reply: dict) -> str:
@@ -316,8 +351,7 @@ def _speak_ready(state, owner, turns, questions, replies, *, one_shot=False,
     if owner and ready and not messages:
         response = _screen_answer(answers, replies[ready[-1]["id"]])
     else:
-        response = _say(answers, card=answers,
-                        reprompt="" if one_shot and not answers.rstrip().endswith("?") else ANYTHING_ELSE)
+        response = _say(answers, card=answers, listen=not one_shot or answers.rstrip().endswith("?"))
     # "No" then answers the question; otherwise it means there is nothing else.
     response["sessionAttributes"] = {"asked": answers.rstrip().endswith("?"), **attributes}
     return _show(state, owner, turns, response, waiting)
@@ -362,9 +396,10 @@ def _render(result, screen):
         directive = apl_directive(token=screen["token"], turns=turns, thinking=thinking,
                                   poll_ms=SCREEN_DELAY_MS if thinking else 0, idle_minutes=IDLE_MINUTES,
                                   title=os.environ.get("ASSISTANT_NAME", "Assistant")[:128])
-        response = dict(result["response"], directives=[directive])
-        if thinking or response.get("shouldEndSession"):
+        response = dict(result["response"], directives=[directive, *result["response"].get("directives", [])])
+        if thinking or response.get("shouldEndSession", True):
             # Omitted: leave the screen active without opening the microphone.
+            response["directives"] = [directive]
             response.pop("shouldEndSession", None)
             response.pop("reprompt", None)
         rendered = dict(result, response=response)
@@ -447,7 +482,8 @@ def _screen_event(event, owner, state):
         result = _say(answer) if answer else _listen()
         if answer:
             result["response"].pop("shouldEndSession")
-        result["sessionAttributes"] = event["session"].get("attributes") or {}
+        attributes = event["session"].get("attributes") or {}
+        result["sessionAttributes"] = {k: v for k, v in attributes.items() if k != "missed"}
         return result, "screen action"
     if (not target or args != (["poll", int(screen["step"])] if screen["step"] else ["poll"])
             or (len(args) == 2 and type(args[1]) is not int)):
@@ -483,6 +519,15 @@ def _screen_event(event, owner, state):
 
 
 # -- Requests -----------------------------------------------------------------
+
+
+def _missed(attributes: dict) -> dict:
+    """Nothing usable was heard: cue and listen again, but not forever. Then the microphone closes without a word."""
+    missed = int(attributes.get("missed", 0)) + 1
+    kept = {k: v for k, v in attributes.items() if k != "missed"}  # "yes" must still answer the last question
+    if missed > MAX_MISSES:
+        return {"version": "1.0", "response": {"shouldEndSession": True}, "sessionAttributes": kept}
+    return dict(_listen(), sessionAttributes=dict(kept, missed=missed))
 
 
 def _spoken_text(intent: dict) -> str:
@@ -542,6 +587,9 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
     active_token = state.screen.get("token") if owner and state.screen.get("owner") == owner else None
     if state.screen:  # supersede any outstanding automatic check before waiting for voice
         state.save(pending)
+    attributes = session.get("attributes") or {}
+    if name in (PLAIN_INTENT, FREE_INTENT) and not session.get("new"):
+        name = SPOKEN_CONTROLS.get(text.lower().rstrip("?!. "), name)
     if name in _STOP_INTENTS:
         result = _say("Goodbye.")
         if active_token and (event["context"].get(APL) or {}).get("token") == active_token:
@@ -550,10 +598,10 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
     if name == "AMAZON.HelpIntent":
         return _show(state, owner, turns, _say(HELP, reprompt=ASK), pending), "help"
     if name in ("AMAZON.YesIntent", "AMAZON.NoIntent"):
-        if not (session.get("attributes") or {}).get("asked"):
+        if not attributes.get("asked"):
             if name == "AMAZON.NoIntent":
                 return _say("Goodbye."), "no"
-            return _show(state, owner, turns, _say(ASK, reprompt=ASK), pending), "yes"
+            return _show(state, owner, turns, _listen(), pending), "yes"
         text = "yes" if name == "AMAZON.YesIntent" else "no"
 
     if owner:
@@ -583,8 +631,8 @@ def _handle(event: dict, deadline: float) -> tuple[dict, str]:
         return _show(state, owner, turns, result, []), "cancel"
 
     if not text:
-        return _show(state, owner, turns, _say(NOT_UNDERSTOOD, reprompt=ASK), pending), "not understood"
-    question = _send(user, text, str((session.get("attributes") or {}).get("told", "")), followup)
+        return _show(state, owner, turns, _missed(attributes), pending), "not understood"
+    question = _send(user, text, str(attributes.get("told", "")), followup)
     state.add(question)
     replies = _wait(state.questions, [question], deadline)
     return (_speak_ready(state, owner, turns, state.questions, replies, one_shot=bool(session.get("new"))),

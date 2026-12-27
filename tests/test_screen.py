@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from test_alexa import SKILL, Context, load, speech
+from test_alexa import ELICIT, SKILL, Context, checked, load, speech
 
 pytest_plugins = ("test_alexa",)
 
@@ -46,7 +46,7 @@ def show(skill, monkeypatch):
             event["session"]["attributes"] = attributes
         result = index.lambda_handler(event, Context())
         assert len(json.dumps(result).encode()) <= 120_000
-        return result
+        return checked(result)
 
     def answer(question, text, *, conversation=None, error=None):
         skill.aws.dynamodb.Table(skill.table).put_item(Item={
@@ -58,7 +58,7 @@ def show(skill, monkeypatch):
 
 
 def directive(result):
-    only, = result["response"]["directives"]
+    only, = [one for one in result["response"]["directives"] if one != ELICIT]
     return only
 
 
@@ -81,14 +81,15 @@ def test_manifest_adds_only_landscape_hubs():
 def test_audio_fallback(show, options):
     result = show.send(**options)
     assert speech(result) == show.handler.WORKING and "reprompt" in result["response"]
-    assert "directives" not in result["response"]
+    assert result["response"]["directives"] == [ELICIT]
     assert len(show.queued()) == 1
 
 
 def assert_listening(result, *, screen=False):
     response = result["response"]
-    expected = {"outputSpeech", "shouldEndSession"}
-    assert set(response) == (expected | {"directives"} if screen else expected)
+    assert set(response) == {"outputSpeech", "shouldEndSession", "directives"}
+    assert [one["type"] for one in response["directives"]] == (
+        [APL + ".RenderDocument"] if screen else []) + ["Dialog.ElicitSlot"]
     assert response["shouldEndSession"] is False
     assert response["outputSpeech"]["type"] == "SSML"
     prompt = ElementTree.fromstring(response["outputSpeech"]["ssml"])
@@ -481,7 +482,7 @@ def test_voice_only_keeps_both_wait_prompts(show, clock):
     clock(301)
     later = show.send(version=None, name="Continue_Intent")
     assert speech(later) == show.handler.NO_ANSWER_YET and "reprompt" in later["response"]
-    assert "directives" not in later["response"]
+    assert later["response"]["directives"] == [ELICIT]
 
 
 def complete(show, text):
@@ -530,6 +531,23 @@ def test_header_ask_on_welcome_and_ready_is_scoped_and_listens(show):
     assert_listening(ask)
     assert ask["sessionAttributes"] == {"asked": True}
     assert not show.queued()
+
+
+def test_unclear_replies_keep_the_screen_and_close_the_microphone(show):
+    ready = complete(show, "Shall I?")
+    attributes = ready["sessionAttributes"]
+    for _ in range(show.handler.MAX_MISSES):
+        miss = show.send(name="AMAZON.FallbackIntent", query=None, attributes=attributes)
+        assert_listening(miss, screen=True)
+        assert [t["answer"] for t in turns(miss)] == ["Shall I?"]
+        attributes = miss["sessionAttributes"]
+    quiet = show.send(name="AMAZON.FallbackIntent", query=None, attributes=attributes)
+    assert set(quiet["response"]) == {"directives"} and [t["answer"] for t in turns(quiet)] == ["Shall I?"]
+    assert quiet["sessionAttributes"] == {"asked": True}
+    # A tap is a fresh start.
+    ask = show.send(token=directive(quiet)["token"], args=["ask"], attributes={"asked": True, "missed": 2})
+    assert_listening(ask)
+    assert ask["sessionAttributes"] == {"asked": True} and not show.queued()
 
 
 def test_message_specific_replay_does_not_remount_or_dispatch(show, clock):

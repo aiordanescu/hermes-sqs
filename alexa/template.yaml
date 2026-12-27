@@ -23,9 +23,15 @@ Parameters:
     Default: ""
     AllowedPattern: "[A-Za-z0-9_-]{0,64}"
     Description: Optional. One conversation for everybody and every skill id, under this name. Empty means one per account and skill.
+  CueObject:
+    Type: String
+    Default: ""
+    AllowedPattern: "([a-z0-9][a-z0-9.-]+/[A-Za-z0-9/_.-]+)?"
+    Description: Optional. Your own listening cue, an MP3 in a private bucket of this region, as bucket/key.mp3
 
 Conditions:
   HasSkill: !Not [!Equals [!Join ["", !Ref SkillId], none]]
+  HasCue: !Not [!Equals [!Ref CueObject, ""]]
 
 Resources:
   Requests:
@@ -86,6 +92,10 @@ Resources:
               - Effect: Allow
                 Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
                 Resource: !GetAtt SkillLog.Arn
+              - !If
+                - HasCue
+                - {Effect: Allow, Action: "s3:GetObject", Resource: !Sub "arn:${AWS::Partition}:s3:::${CueObject}"}
+                - !Ref AWS::NoValue
 
   Skill:
     Type: AWS::Lambda::Function
@@ -106,6 +116,7 @@ Resources:
           ASSISTANT_NAME: !Ref AssistantName
           CONVERSATION: !Ref Conversation
           IDLE_MINUTES: !Ref IdleMinutes
+          CUE_OBJECT: !Ref CueObject
       Code:
         ZipFile: @handler@
 

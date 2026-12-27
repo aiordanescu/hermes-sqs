@@ -1,10 +1,13 @@
 """The Alexa Lambda against the fake AWS, and the files build.py writes. A thread plays the Hermes gateway."""
 
+import hashlib
 import importlib.util
 import json
 import logging
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree
 
 import pytest
 
@@ -28,6 +31,23 @@ class Context:
         return int(self.seconds * 1000)
 
 
+ELICIT = {"type": "Dialog.ElicitSlot", "slotToElicit": "query", "updatedIntent": {
+    "name": "Ask_Anything", "confirmationStatus": "NONE",
+    "slots": {"query": {"name": "query", "confirmationStatus": "NONE"}}}}
+
+
+def checked(result):
+    """Amazon's rules for every response: an open microphone always takes free speech, and nothing else does."""
+    response = result["response"]
+    directives = response.get("directives", [])
+    dialog = [one for one in directives if one["type"].startswith("Dialog.")]
+    assert dialog == ([ELICIT] if response.get("shouldEndSession") is False else [])
+    if dialog:
+        assert response["outputSpeech"]["ssml"]  # the prompt
+        assert not any(one["type"].endswith("ExecuteCommands") for one in directives)
+    return result
+
+
 class Skill:
     def __init__(self, handler, aws, queue, table):
         self.handler, self.aws, self.queue, self.table = handler, aws, queue, table
@@ -45,7 +65,7 @@ class Skill:
             event["session"]["attributes"] = {"asked": asked}
         if attributes is not None:  # Alexa sends back what the last response had
             event["session"]["attributes"] = attributes
-        return self.handler.lambda_handler(event, Context())
+        return checked(self.handler.lambda_handler(event, Context()))
 
     def ask(self, query, intent="Say_Whats", **more):
         return self.request(intent=intent, query=query, **more)
@@ -94,6 +114,10 @@ def is_open(response):
     return not response["response"]["shouldEndSession"]
 
 
+def is_cue(response):
+    return speech(response) == '<audio src="soundbank://soundlibrary/computers/beeps_tones/beeps_tones_06"/>'
+
+
 def test_a_quick_answer(skill):
     skill.gateway("You have one meeting.")
     response = skill.ask("on my calendar", new=True)
@@ -117,7 +141,88 @@ def test_the_queued_request_fits_the_plugin(skill):
 
 def test_inside_an_open_session_the_microphone_stays_open(skill):
     skill.gateway("Done.")
-    assert is_open(skill.ask("the lights off", "Say_Turn"))
+    response = skill.ask("the lights off", "Say_Turn")
+    assert is_open(response) and speech(response) == "Done." and "reprompt" not in response["response"]
+
+
+@pytest.mark.parametrize("intent, query", [("AMAZON.FallbackIntent", None), ("Ask_Anything", None), ("Ask_Anything", " "),
+                                           ("Say_What", None)])
+def test_unclear_replies_get_the_cue_twice_and_then_silence(skill, intent, query):
+    attributes = {"asked": True, "told": "News"}
+    for missed in (1, 2):
+        response = skill.request(intent=intent, query=query, attributes=attributes)
+        assert is_cue(response) and is_open(response) and "reprompt" not in response["response"]
+        attributes = response["sessionAttributes"]
+        assert attributes == {"asked": True, "told": "News", "missed": missed}
+    response = skill.request(intent=intent, query=query, attributes=attributes)
+    assert response["response"] == {"shouldEndSession": True}
+    assert skill.queued() == []
+
+
+def test_a_clear_reply_starts_the_count_again(skill):
+    skill.gateway("Fine.")
+    assert "missed" not in skill.ask("the time", attributes={"missed": 2})["sessionAttributes"]
+
+
+@pytest.mark.parametrize("said", ["How are things at home?", "Paris", "stop the music in the kitchen", "yes please"])
+def test_a_free_reply_is_passed_on_as_it_was_said(skill, said):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask(said, "Ask_Anything")
+    assert skill.queued()[0]["text"] == said
+
+
+@pytest.mark.parametrize("said, intent", [
+    ("stop", "AMAZON.StopIntent"), ("Exit.", "AMAZON.StopIntent"), ("goodbye", "AMAZON.StopIntent"),
+    ("that's all", "AMAZON.StopIntent"), ("no thanks", "AMAZON.NoIntent"),
+    ("cancel", "AMAZON.CancelIntent"), ("never mind", "AMAZON.CancelIntent"), ("drop it", "Cancel_Question"),
+    ("help", "AMAZON.HelpIntent"), ("what did you find", "Continue_Intent"),
+    ("yes", "AMAZON.YesIntent"), ("No", "AMAZON.NoIntent")])
+@pytest.mark.parametrize("pending", [False, True])
+def test_controls_work_when_they_arrive_as_a_free_reply(skill, said, intent, pending):
+    skill.handler.WAIT_SECONDS = 0.1
+
+    def respond(user, **request):
+        if pending:
+            skill.ask("that noise", user=user)
+        skill.queued()  # out of the way
+        return skill.request(user=user, **request), skill.pending(), len(skill.queued())
+
+    as_text = respond("u1", intent="Ask_Anything", query=said)
+    skill.aws.dynamodb.Table(skill.table).delete_item(
+        Key={"request_id": "pending:alexa-" + hashlib.sha256(b"u1").hexdigest()[:16]})
+    assert as_text == respond("u2", intent=intent)
+
+
+@pytest.mark.parametrize("said, sent", [("yes", "yes"), ("Yeah.", "yes"), ("no", "no"), ("no thank you", "no")])
+def test_yes_and_no_as_a_free_reply_answer_a_question(skill, said, sent):
+    skill.handler.WAIT_SECONDS = 0.1
+    skill.ask(said, "Ask_Anything", asked=True)
+    assert skill.queued()[0]["text"] == sent
+
+
+def test_yes_without_a_question_only_listens(skill):
+    response = skill.request(intent="AMAZON.YesIntent", asked=False)
+    assert is_cue(response) and is_open(response)
+
+
+def test_your_own_cue_is_a_signed_link_to_a_private_file(skill, monkeypatch):
+    monkeypatch.setenv("CUE_OBJECT", "some-bucket/cues/ready.mp3")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-2")
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    handler = load("handler")
+    ssml = handler._listen()["response"]["outputSpeech"]["ssml"]
+    cue, = ElementTree.fromstring(ssml)
+    link = urlsplit(cue.attrib["src"])
+    query = parse_qs(link.query)
+    assert (link.scheme, link.netloc, link.path) == (
+        "https", "some-bucket.s3.us-east-2.amazonaws.com", "/cues/ready.mp3")
+    assert query["X-Amz-Expires"] == ["300"] and query["X-Amz-Signature"] and len(ssml) < 8000
+
+
+@pytest.mark.parametrize("broken", ["no-key", "Not A Bucket/x.mp3"])
+def test_a_wrong_cue_setting_falls_back_to_the_sound_library(skill, monkeypatch, broken):
+    monkeypatch.setenv("CUE_OBJECT", broken)
+    assert load("handler")._cue() == skill.handler.DEFAULT_CUE
 
 
 def test_a_question_back_can_be_answered_with_yes(skill):
@@ -315,7 +420,8 @@ def test_speech_is_valid_and_short_enough(skill):
 
 def test_the_model_and_the_handler_agree(skill):
     build = load("build")
-    model = build.interaction_model("Jarvis", ["Jarvis", "My Butler"])["interactionModel"]["languageModel"]
+    whole = build.interaction_model("Jarvis", ["Jarvis", "My Butler"])["interactionModel"]
+    model = whole["languageModel"]
     assert model["invocationName"] == "jarvis"
     assert len(model["intents"]) + sum(len(i.get("slots", [])) for i in model["intents"]) <= 350  # Alexa's limit
     names = [i["name"] for i in model["intents"]]
@@ -331,6 +437,17 @@ def test_the_model_and_the_handler_agree(skill):
                 got = skill.handler._spoken_text({"name": intent["name"], "slots": {slot["name"]: {"value": "the thing"}}})
                 assert got == ("the thing" if intent["name"] in ("Ask_Anything", "Say_Anything") else said)
                 assert sample != "{query}" and sample.count("{") == 1  # AMAZON.SearchQuery wants words around it
+    # What the Lambda elicits is in the dialog model, is never delegated to Alexa, and takes the bare reply.
+    elicit = ELICIT["updatedIntent"]
+    assert [i["name"] for i in model["intents"] for s in i.get("slots", []) if "samples" in s] == [elicit["name"]]
+    slot, = next(i["slots"] for i in model["intents"] if i["name"] == elicit["name"])
+    assert slot == {"name": ELICIT["slotToElicit"], "type": "AMAZON.SearchQuery", "samples": ["{query}"]}
+    rules, = whole["dialog"]["intents"]
+    rule, = rules["slots"]
+    assert rules["name"] == elicit["name"] and set(elicit["slots"]) == {rule["name"]} == {slot["name"]}
+    assert {whole["dialog"]["delegationStrategy"], rules["delegationStrategy"]} == {"SKILL_RESPONSE"}
+    assert rule["type"] == slot["type"] and rule["elicitationRequired"]
+    assert [p["id"] for p in whole["prompts"]] == [rule["prompts"]["elicitation"]]
 
 
 def test_what_you_say_can_differ_from_the_name(tmp_path, monkeypatch):
@@ -364,7 +481,11 @@ def test_the_template_carries_the_handler():
     text = build.template()
     assert "@handler@" not in text and len(text.encode()) < 51_200  # CloudFormation's limit without S3
     code = json.loads(text.split("ZipFile: ", 1)[1].splitlines()[0])
-    assert (ROOT / "alexa" / "apl.py").read_text() in code
+    renderer = vars(load("apl"))["apl_directive"]
+    scope = {}
+    exec(code[code.index("import html as _apl_html"):code.index("logger = ")], scope)
+    options = dict(token="t", turns=[{"question": "Why?", "answer": "So <b>."}], thinking=True, poll_ms=9)
+    assert scope["apl_directive"](**options) == renderer(**options)
     assert "from alexa.apl" not in code
     compile(code, "index.py", "exec")
     notify = text.split("ZipFile: |\n")[1].split("\n  NotifySource:", 1)[0]
