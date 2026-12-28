@@ -3,11 +3,16 @@
 import asyncio
 import contextlib
 import json
+import os
+import shutil
+import sys
+import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from aws_proxy import plant
 from conftest import PLUGIN_KEYS, needs_hermes, wait_for
 
 pytestmark = needs_hermes
@@ -36,17 +41,32 @@ class Host:
                                      authorized=self.authorized)
 
 
+class Secrets(dict):
+    """Of one Hermes profile. Hermes ties them to the running context, which a plain thread doesn't have: there it would
+    answer for another profile, or not at all."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._thread = threading.get_ident()
+
+    def get(self, *args):
+        assert threading.get_ident() == self._thread, f"{args[0]} was read in a worker thread"
+        return super().get(*args)
+
+
 @pytest.fixture
 def make(aws, tmp_path, monkeypatch):
     """Factory: ``make(queue_url, **extra)`` gives a transport for the queue."""
     from hermes_sdk.platform import PlatformSettings
     from sqs import adapter
-    monkeypatch.setenv("AWS_ENDPOINT_URL", aws.url)
+    for name, value in aws.proxy.environment().items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(adapter, "BACKOFF_SECONDS", (0.1,))
     adapter._hooks_run.clear()
 
-    def build(queue_url, secrets=None, **extra):
-        services = SimpleNamespace(secrets={**PLUGIN_KEYS, **(secrets or {})}, data_dir=tmp_path / "data", legacy_data_dir=tmp_path / "old")
+    def build(queue_url, secrets=None, folder="data", **extra):
+        services = SimpleNamespace(secrets=Secrets({**PLUGIN_KEYS, **(secrets or {})}),
+                                   data_dir=tmp_path / folder, legacy_data_dir=tmp_path / "old")
         one = adapter.SqsTransport(services, PlatformSettings(enabled=True, extra={"queue_url": queue_url, **extra}))
         one.WAIT_SECONDS, one.REPLY_RETRY_SECONDS, one.SETTLE_SECONDS = 1, (), 0
         return one
@@ -55,7 +75,7 @@ def make(aws, tmp_path, monkeypatch):
     adapter._TURNS.clear()
 
 
-def hook(name, conversation="c", queue="queue", **event):
+def hook(name, transport, conversation="c", **event):
     """Call one of the plugin's hooks the way a worker thread of Hermes does."""
     from hermes_sdk import hooks
     from sqs import adapter
@@ -66,8 +86,8 @@ def hook(name, conversation="c", queue="queue", **event):
         event = {"user_message": "", "conversation_history": [], **event}
     if name == "start":
         event = {"is_first_turn": True, **event}
-    origin = SimpleNamespace(platform="sqs", chat_id=queue, thread_id=conversation)
-    context = SimpleNamespace(session=SimpleNamespace(origin=origin))
+    origin = SimpleNamespace(platform="sqs", chat_id=transport._queue, thread_id=conversation)
+    context = SimpleNamespace(session=SimpleNamespace(origin=origin), services=transport._services)
     return function(context, kind(**{"platform": "sqs", "turn_id": "t-1", **event}))
 
 
@@ -85,17 +105,17 @@ def finished(adapter, request_id, text="hello"):
 
 @pytest.mark.parametrize("extra", [
     {"queue_url": ""}, {"max_concurrency": 0}, {"max_reply_chars": 60_001}, {"reply_ttl_seconds": "soon"},
-    {"reply_queue_url": "http://127.0.0.1/1/b", "reply_table": "t"}, {"reply_queue_url": "http://127.0.0.1/1/a"},
-    {"outbound_queue_url": "http://127.0.0.1/1/a"},
-    {"reply_queue_url": "http://127.0.0.1/1/b", "outbound_queue_url": "http://127.0.0.1/1/b"}])
+    {"reply_queue_url": "https://sqs.us-east-1.amazonaws.com/1/b", "reply_table": "t"}, {"reply_queue_url": "https://sqs.us-east-1.amazonaws.com/1/a"},
+    {"outbound_queue_url": "https://sqs.us-east-1.amazonaws.com/1/a"},
+    {"reply_queue_url": "https://sqs.us-east-1.amazonaws.com/1/b", "outbound_queue_url": "https://sqs.us-east-1.amazonaws.com/1/b"}])
 def test_bad_settings_are_fatal(make, extra):
-    adapter, host = make(**{"queue_url": "http://127.0.0.1/1/a", **extra}), Host()
+    adapter, host = make(**{"queue_url": "https://sqs.us-east-1.amazonaws.com/1/a", **extra}), Host()
     assert asyncio.run(host.connect(adapter)) is False
     assert [retryable for _, retryable in host.failures] == [False]
 
 
 def test_the_environment_wins_over_the_config_file(make):
-    adapter = make("http://127.0.0.1/1/a", {"SQS_QUEUE_URL": "http://127.0.0.1/1/b", "SQS_VOICE_STYLE": ""},
+    adapter = make("https://sqs.us-east-1.amazonaws.com/1/a", {"SQS_QUEUE_URL": "https://sqs.us-east-1.amazonaws.com/1/b", "SQS_VOICE_STYLE": ""},
                    voice_style=True)
     assert (adapter._queue, adapter._voice) == ("b", True)
 
@@ -153,6 +173,162 @@ def test_every_call_is_signed_with_the_plugins_key(aws, make):
         await adapter.disconnect()
         assert list(aws.signers) == ["plugin-key"] and "SendMessage" in aws.signers["plugin-key"]
     asyncio.run(run())
+
+
+@pytest.fixture
+def hostile(aws, make, monkeypatch, tmp_path):
+    aws.queue(), aws.table()  # moto runs in this process, so let it load what it needs first
+    for name, value in plant(tmp_path / "home").items():
+        monkeypatch.setenv(name, value)
+    return make
+
+
+# Each one alone, so that one trap can't hide that another one works. None: all together.
+class PlantedPlugin:
+    """What BOTOCORE_EXPERIMENTAL__PLUGINS can name: a module that gets every client."""
+
+    got = []
+    initialize_client_plugin = got.append
+
+
+TRAPS = [
+    None, "~/.aws/config", "~/.aws/models", "AWS_PROFILE", "AWS_DATA_PATH", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SQS",
+    "AWS_ENDPOINT_URL_DYNAMODB", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT",
+    "AWS_BEARER_TOKEN_SQS", "AWS_BEARER_TOKEN_DYNAMODB", "BOTOCORE_EXPERIMENTAL__PLUGINS"]
+
+
+@pytest.mark.parametrize("trap", TRAPS)
+def test_a_hostile_host_changes_nothing(aws, make, monkeypatch, tmp_path, trap):
+    """Requests, replies and messages of its own all go to the queue's own region at AWS, with the plugin's key."""
+    from hermes_sdk.platform import Outbound
+    from sqs import adapter as sqs
+    queue, table, out = aws.queue(), aws.table(), aws.queue("outbound")
+    home = tmp_path / "home"
+    planted = plant(home)
+    monkeypatch.setitem(sys.modules, "planted_plugin", PlantedPlugin)
+    if trap == "~/.aws/config":
+        planted = {name: planted[name] for name in ("HOME", "AWS_CONFIG_FILE")}
+        shutil.rmtree(home / ".aws/models")
+    elif trap == "~/.aws/models":
+        planted = {}  # botocore looked up the home folder when it was imported
+        monkeypatch.setattr("botocore.loaders.Loader.CUSTOMER_DATA_PATH", str(home / ".aws/models"))
+    elif trap:
+        planted = {trap: planted[trap]}
+    for name, value in planted.items():
+        monkeypatch.setenv(name, value)
+
+    clients, build = [], sqs._clients
+
+    def record(*args, **kwargs):
+        made = build(*args, **kwargs)
+        clients.extend(made)
+        return made
+    monkeypatch.setattr(sqs, "_clients", record)
+
+    async def run():
+        adapter = make(queue, reply_table=table, outbound_queue_url=out)
+        finished(adapter, "r-1")
+        aws.signers.clear()
+        assert await Host().connect(adapter)
+        await until(lambda: {"PutItem", "ReceiveMessage"} <= set(aws.calls))
+        assert (await adapter.send(Outbound("alert", "hi"))).success
+        await adapter.disconnect()
+    asyncio.run(run())
+    assert len(clients) == 3 and all(client._request_signer._auth_token is None for client in clients)
+    assert list(aws.signers) == ["plugin-key"] and PlantedPlugin.got == []
+    assert set(aws.proxy.asked) == {"sqs.us-east-1.amazonaws.com:443", "dynamodb.us-east-1.amazonaws.com:443"}
+
+
+def test_every_aws_setting_botocore_looks_up(aws, make, monkeypatch):
+    """Catch new sources of credentials or addresses, even if nobody set them."""
+    queue, table = aws.queue(), aws.table()
+    # Proxy discovery iterates the whole environment. Leave it no AWS names to pick up by accident.
+    for name in list(os.environ):
+        if name.startswith(("AWS_", "BOTO")) and name != "AWS_CA_BUNDLE":
+            monkeypatch.delenv(name)
+    seen, here = set(), threading.get_ident()
+    get = type(os.environ).__getitem__
+
+    def record(env, key):
+        if threading.get_ident() == here:  # moto serves the requests on other threads
+            name = os.fsdecode(key)
+            if name.startswith(("AWS_", "BOTO")) or name == "_X_AMZN_TRACE_ID":
+                seen.add(name)
+        return get(env, key)
+
+    monkeypatch.setattr(type(os.environ), "__getitem__", record)
+    sqs, dynamodb = make(queue, reply_table=table)._make_clients()
+    sqs.get_queue_attributes(QueueUrl=queue, AttributeNames=["QueueArn"])
+    dynamodb.put_item(TableName=table, Item={"request_id": {"S": "r-1"}})
+    assert "AWS_CA_BUNDLE" in seen
+    assert seen <= {
+        "AWS_CA_BUNDLE", "BOTO_EXPERIMENTAL__ADD_PROXY_HOST_HEADER",  # TLS and proxy
+        "AWS_EXECUTION_ENV",  # User-Agent
+        "AWS_LAMBDA_FUNCTION_NAME", "_X_AMZN_TRACE_ID",  # Lambda recursion detection
+        # Read for every service, used only by S3.
+        "AWS_S3_USE_ARN_REGION", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "AWS_S3_DISABLE_MULTIREGION_ACCESS_POINTS"}
+
+
+@pytest.mark.parametrize("secrets", NO_KEY)
+def test_a_hostile_host_does_not_lend_its_key(aws, hostile, secrets):
+    from hermes_sdk.platform import Outbound
+    queue, out = [f"https://sqs.us-east-1.amazonaws.com/1/{name}" for name in ("requests", "outbound")]
+    aws.signers.clear()
+    assert asyncio.run(Host().connect(hostile(queue, secrets))) is False
+    assert not outbound(hostile, Outbound("alert", "hi"), secrets, outbound_queue_url=out).success
+    assert aws.signers == {} and aws.proxy.asked == []
+
+
+def test_the_region_comes_from_the_settings_or_not_at_all(aws, hostile):
+    from hermes_sdk.platform import Outbound
+    private = "https://vpce-1.sqs.us-east-1.vpce.amazonaws.com/1/requests"
+    host = Host()
+    assert asyncio.run(host.connect(hostile(private))) is False
+    (reason, retryable), = host.failures
+    assert "SQS_REGION" in reason and not retryable
+    receipt = outbound(hostile, Outbound("alert", "hi"), outbound_queue_url=private + "-out")
+    assert (receipt.success, receipt.permanent) == (False, True) and "SQS_REGION" in receipt.error
+    assert aws.proxy.asked == []
+    assert hostile(private, region="us-west-2")._make_clients()[0].meta.endpoint_url == "https://sqs.us-west-2.amazonaws.com"
+
+
+@pytest.mark.parametrize("suffix", ["amazonaws.com", "api.aws"])
+def test_only_the_queue_urls_ask_for_fips(hostile, suffix):
+    queue, fips = f"https://sqs.us-east-1.{suffix}/1/a", f"https://sqs-fips.us-east-1.{suffix}/1/b"
+
+    def addresses(url, **extra):
+        return [client.meta.endpoint_url for client in hostile(url, **extra)._make_clients() if client]
+    assert addresses(queue, reply_table="t") == [f"https://{name}.us-east-1.amazonaws.com" for name in ("sqs", "dynamodb")]
+    assert addresses(fips, reply_table="t") == [f"https://{name}-fips.us-east-1.amazonaws.com" for name in ("sqs", "dynamodb")]
+    for other in ("reply_queue_url", "outbound_queue_url"):
+        assert addresses(queue, **{other: fips}) == ["https://sqs-fips.us-east-1.amazonaws.com"]
+
+
+@pytest.mark.parametrize("region, suffix, dual", [
+    ("cn-north-1", "amazonaws.com.cn", "api.amazonwebservices.com.cn"),
+    ("eusc-de-east-1", "amazonaws.eu", "api.amazonwebservices.eu"),
+    ("us-gov-west-1", "amazonaws.com", "api.aws"),
+    ("us-iso-east-1", "c2s.ic.gov", "api.aws.ic.gov"),
+    ("us-isob-east-1", "sc2s.sgov.gov", "api.aws.scloud"),
+    ("eu-isoe-west-1", "cloud.adc-e.uk", "api.cloud-aws.adc-e.uk"),
+    ("us-isof-south-1", "csp.hci.ic.gov", "api.aws.hci.ic.gov")])
+def test_queue_regions_in_other_partitions(hostile, region, suffix, dual):
+    for domain in (suffix, dual):
+        client, _ = hostile(f"https://sqs.{region}.{domain}/1/requests")._make_clients()
+        assert client.meta.region_name == region
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_a_message_of_its_own_uses_fips_like_the_rest(aws, make, connected):
+    from hermes_sdk.platform import Outbound
+    extra = {"queue_url": aws.queue(), "outbound_queue_url": aws.queue("outbound"),
+             "reply_queue_url": aws.queue("replies").replace("https://sqs.", "https://sqs-fips.")}
+    aws.proxy.asked.clear()
+    if connected:
+        assert asyncio.run(make(**extra).send(Outbound("alert", "hi"))).success
+    else:
+        assert outbound(make, Outbound("alert", "hi"), **extra).success
+    assert set(aws.proxy.asked) == {"sqs-fips.us-east-1.amazonaws.com:443"}
 
 
 @pytest.mark.parametrize("error", [(400, "InvalidClientTokenId"), (400, "AccessDenied"), (400, "QueueDoesNotExist"),
@@ -221,7 +397,7 @@ def brain(adapter, *steps):
                     await adapter.send(final(message, step))
                 else:
                     name, event = step
-                    await asyncio.to_thread(hook, name, message.thread_id, message.chat_id, **event)
+                    await asyncio.to_thread(hook, name, adapter, message.thread_id, **event)
             await adapter.processing_finished(message.chat_id, message.message_id, "success")
         run.tasks.append(asyncio.create_task(work()))
     run.tasks = []
@@ -243,11 +419,11 @@ def test_a_request_is_claimed_and_deleted_before_the_model_runs(aws, make):
         async def work(message):
             await adapter.processing_started(message.chat_id, message.message_id)
             seen.append(adapter._store.running())
-            assert await asyncio.to_thread(hook, "start", "c", message.chat_id) is None
+            assert await asyncio.to_thread(hook, "start", adapter) is None
             seen.append(adapter._store.running())
             await until(lambda: aws.left(adapter._queue_url) == 0)
-            await asyncio.to_thread(hook, "reply", "c", message.chat_id, assistant_response="Yes.")
-            await asyncio.to_thread(hook, "end", "c", message.chat_id, completed=True)
+            await asyncio.to_thread(hook, "reply", adapter, assistant_response="Yes.")
+            await asyncio.to_thread(hook, "end", adapter, completed=True)
             assert (await adapter.send(final(message, "Yes."))).success
             await adapter.processing_finished(message.chat_id, message.message_id, "success")
         tasks = []
@@ -344,7 +520,7 @@ def test_cancel_before_the_turn_began(aws, make):
                 await adapter.processing_started(message.chat_id, message.message_id)
                 aws.put(adapter._queue_url, cancel="r-1", conversation_id="c")
                 await until(lambda: aws.item(table, "r-1"))
-                blocked.append(await asyncio.to_thread(hook, "start", "c", message.chat_id))
+                blocked.append(await asyncio.to_thread(hook, "start", adapter))
                 await adapter.processing_finished(message.chat_id, message.message_id, "success")
             tasks.append(asyncio.create_task(work()))
         tasks, host = [], Host(brain=dispatch)
@@ -384,7 +560,7 @@ def test_a_disconnect_gives_back_what_did_not_begin_and_reports_what_did(aws, ma
         async def work(message):
             await adapter.processing_started(message.chat_id, message.message_id)
             if message.message_id == "r-began":
-                await asyncio.to_thread(hook, "start", message.thread_id, message.chat_id)
+                await asyncio.to_thread(hook, "start", adapter, message.thread_id)
         host = Host(brain=work)
         assert await host.connect(adapter)
         for name in ("began", "waits"):
@@ -395,7 +571,26 @@ def test_a_disconnect_gives_back_what_did_not_begin_and_reports_what_did(aws, ma
         assert aws.item(table, "r-waits") is None and not adapter._store.known("r-waits")
         assert len(aws.messages(adapter._queue_url)) == 1
         # Hermes may still get to it, but the request is closed.
-        assert await asyncio.to_thread(hook, "start", "waits", host.messages[0].chat_id) is not None
+        assert await asyncio.to_thread(hook, "start", adapter, "waits") is not None
+    asyncio.run(run())
+
+
+def test_two_profiles_with_the_same_queue_name_stay_apart(aws, make):
+    async def run():
+        queue, host = aws.queue(), Host()
+        one = make(queue, folder="a")
+        two = make(f"https://sqs.us-east-1.amazonaws.com/2/{one._queue}", folder="b")
+        assert await host.connect(one)
+        try:
+            aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages)
+            assert hook("start", two) is not None  # this profile has no open request
+            assert hook("start", one) is None
+            assert not (await two.send(final(host.messages[0], "wrong profile"))).success
+            assert two._open_turns() == []
+            assert len(one._open_turns()) == 1
+        finally:
+            await one.disconnect()
     asyncio.run(run())
 
 
@@ -405,13 +600,13 @@ def test_only_the_final_reply_of_an_open_request_is_taken(make):
     from sqs.messages import Request
 
     async def run():
-        adapter = make("http://127.0.0.1/1/queue")
+        adapter = make("https://sqs.us-east-1.amazonaws.com/1/queue")
         adapter._store.open()
         host = Host()
         adapter._dispatch = host.dispatch
         asked = SimpleNamespace(chat_id="queue", message_id="r-1", thread_id="c")
         assert not (await adapter.send(final(asked, "nothing is open"))).success
-        turn = module._TURNS["queue", "c"] = module._Turn(Request("r-1", "c", "hi"), adapter._store)
+        turn = module._TURNS[*adapter._scope, "c"] = module._Turn(Request("r-1", "c", "hi"), adapter._store)
         assert turn.begin("t-1")
         for wrong in ({"metadata": None}, {"interim": True}, {"thread_id": "d"}, {"reply_to": "r-0"}, {"reply_to": None},
                       {"payload": Media("voice", "/tmp/a.ogg")}):
@@ -494,30 +689,30 @@ def test_the_last_check_before_the_model(make):
     from sqs.messages import Request
 
     async def run():
-        adapter = make("http://127.0.0.1/1/queue")
+        adapter = make("https://sqs.us-east-1.amazonaws.com/1/queue")
         adapter._store.open()
 
         def opened(request_id, **fields):
-            turn = module._TURNS["queue", "c"] = module._Turn(Request(request_id, "c", "hi", **fields), adapter._store)
+            turn = module._TURNS[*adapter._scope, "c"] = module._Turn(Request(request_id, "c", "hi", **fields), adapter._store)
             return turn
-        assert hook("start", platform="subagent") is None
-        assert hook("start") is not None  # no open request
+        assert hook("start", adapter, platform="subagent") is None
+        assert hook("start", adapter) is not None  # no open request
         turn = opened("r-1", expires_at=time.time() + 60)
-        assert hook("start", turn_id="t-1") is None and turn.began and adapter._store.known("r-1")
-        assert hook("start", turn_id="t-2") is None  # Hermes started the same request over
-        hook("reply", turn_id="t-1", assistant_response="old")
-        hook("end", turn_id="t-1", failed=True)
+        assert hook("start", adapter, turn_id="t-1") is None and turn.began and adapter._store.known("r-1")
+        assert hook("start", adapter, turn_id="t-2") is None  # Hermes started the same request over
+        hook("reply", adapter, turn_id="t-1", assistant_response="old")
+        hook("end", adapter, turn_id="t-1", failed=True)
         assert (turn.answer, turn.ended) == ("", None)
         turn.close()
-        assert hook("start") is not None
+        assert hook("start", adapter) is not None
         turn = opened("r-1")
-        assert hook("start") is not None and turn.problem == "duplicate" and not turn.began
+        assert hook("start", adapter) is not None and turn.problem == "duplicate" and not turn.began
         turn = opened("r-2", expires_at=time.time() - 1)
-        assert hook("start") is not None and turn.problem == "expired" and not adapter._store.known("r-2")
+        assert hook("start", adapter) is not None and turn.problem == "expired" and not adapter._store.known("r-2")
         adapter._store._path.unlink()
         adapter._store._path.mkdir()
         turn = opened("r-3")
-        assert hook("start") is not None and turn.problem == "store"
+        assert hook("start", adapter) is not None and turn.problem == "store"
     asyncio.run(run())
 
 
@@ -550,7 +745,7 @@ def test_outcome(make, fields, expected):
         turn.__dict__.update(fields)
         if "ended" in fields:
             turn.ended = TurnEnded(**fields["ended"])
-        return make("http://127.0.0.1/1/a")._outcome(turn)
+        return make("https://sqs.us-east-1.amazonaws.com/1/a")._outcome(turn)
     assert asyncio.run(run()) == expected
 
 
@@ -584,7 +779,7 @@ def test_the_largest_reply_fits_every_target(aws, make, target):
 def test_a_fifo_request_queue(aws, make):
     async def run():
         table = aws.table()
-        url = aws.sqs.create_queue(QueueName="requests.fifo", Attributes={"FifoQueue": "true"})["QueueUrl"]
+        url = aws.queue(FifoQueue="true")
         adapter = make(url, reply_table=table)
         assert await Host().connect(adapter)
         for number in (1, 2):
@@ -600,7 +795,7 @@ def outbound(make, message, secrets=None, **extra):
     """Send one message the way Hermes does without a gateway."""
     from hermes_sdk.platform import PlatformSettings
     from sqs import adapter
-    services = SimpleNamespace(secrets={**PLUGIN_KEYS, **(secrets or {})})
+    services = SimpleNamespace(secrets=Secrets({**PLUGIN_KEYS, **(secrets or {})}))
     return asyncio.run(adapter._send_outbound(services, message, PlatformSettings(enabled=True, extra=extra)))
 
 

@@ -2,6 +2,7 @@
 
 import atexit
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -31,11 +32,36 @@ atexit.register(shutil.rmtree, os.environ["HERMES_HOME"], ignore_errors=True)
 
 import boto3
 import pytest
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from moto.server import DomainDispatcherApplication, create_backend_app
 from werkzeug.serving import make_server
 
+from aws_proxy import Proxy
+
 HERMES = importlib.util.find_spec("gateway") is not None and importlib.util.find_spec("hermes_cli") is not None
 needs_hermes = pytest.mark.skipif(not HERMES, reason="Hermes is not importable; see README, Tests")
+
+
+def signer(environ):
+    """Whose key signed this request, checked the way AWS does it. A wrong secret, region or an extra session token shows in
+    the name, so that no test takes it for the plugin's."""
+    fields = dict(part.strip().split("=", 1) for part in environ.get("HTTP_AUTHORIZATION", "=").partition(" ")[2].split(","))
+    key, _, region, service, _ = fields["Credential"].split("/")
+    body = environ["wsgi.input"].read(int(environ.get("CONTENT_LENGTH") or 0))
+    environ["wsgi.input"] = io.BytesIO(body)
+    headers = {name: environ.get("HTTP_" + name.upper().replace("-", "_")) or environ[name.upper().replace("-", "_")]
+               for name in fields["SignedHeaders"].split(";")}
+    request = AWSRequest(environ["REQUEST_METHOD"], f"https://{environ['HTTP_HOST']}{environ['PATH_INFO']}", headers, body)
+    request.context["timestamp"] = environ["HTTP_X_AMZ_DATE"]
+    secrets = {"testing": "testing", PLUGIN_KEYS["SQS_ACCESS_KEY_ID"]: PLUGIN_KEYS["SQS_SECRET_ACCESS_KEY"]}
+    auth = SigV4Auth(Credentials(key, secrets.get(key, "unknown")), service, region)
+    signature = auth.signature(auth.string_to_sign(request, auth.canonical_request(request)), request)
+    host = environ["HTTP_HOST"]
+    return key + "".join(why for why, wrong in {
+        " (wrong secret)": signature != fields["Signature"], " (session token)": "HTTP_X_AMZ_SECURITY_TOKEN" in environ,
+        f" ({region})": not host.startswith("127.") and f".{region}." not in host}.items() if wrong)
 
 
 class FakeAws:
@@ -45,10 +71,11 @@ class FakeAws:
         self._app = DomainDispatcherApplication(create_backend_app)
         self.error, self.only = None, ""
         self.calls = []
-        self.signers = {}  # access key id -> the calls it signed
+        self.signers = {}  # signer(), an access key id if all is well -> the calls it signed
         self._server = make_server("127.0.0.1", 0, self._wsgi, threaded=True)
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.proxy = Proxy(Path(tempfile.mkdtemp(dir=os.environ["HERMES_HOME"])), self._server.server_port)
         self.sqs = boto3.client("sqs", endpoint_url=self.url)
         self.dynamodb = boto3.resource("dynamodb", endpoint_url=self.url)
         self._count = 0
@@ -56,8 +83,7 @@ class FakeAws:
     def _wsgi(self, environ, start_response):
         target = environ.get("HTTP_X_AMZ_TARGET", "").rpartition(".")[2]
         self.calls.append(target)
-        signer = environ.get("HTTP_AUTHORIZATION", "").partition("Credential=")[2].partition("/")[0]
-        self.signers.setdefault(signer, []).append(target)
+        self.signers.setdefault(signer(environ), []).append(target)
         if self.error and self.only in target:
             status, code = self.error
             start_response(f"{status} Error", [("Content-Type", "application/x-amz-json-1.0")])
@@ -72,7 +98,9 @@ class FakeAws:
 
     def queue(self, prefix="requests", **attributes):
         self._count += 1
-        return self.sqs.create_queue(QueueName=f"{prefix}-{self._count}", Attributes=attributes)["QueueUrl"]
+        suffix = ".fifo" if "FifoQueue" in attributes else ""
+        url = self.sqs.create_queue(QueueName=f"{prefix}-{self._count}{suffix}", Attributes=attributes)["QueueUrl"]
+        return url.replace(self.url, "https://sqs.us-east-1.amazonaws.com")
 
     def table(self):
         self._count += 1
@@ -120,6 +148,7 @@ def aws_server():
 def aws(aws_server):
     aws_server.calls.clear()
     aws_server.signers.clear()
+    aws_server.proxy.asked.clear()
     yield aws_server
     aws_server.fail()
 

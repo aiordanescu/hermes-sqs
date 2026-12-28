@@ -5,7 +5,7 @@ queue, runs each message as an agent turn and, if you want one, writes the outco
 table. The agent can also [send messages of its own](#messages-of-its-own) to another queue. The gateway only makes outbound
 connections, and no model runs while the queue is empty.
 
-Built on the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
+Built on the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.0 and 1.1.2 on Python 3.14.
 For an older Hermes use [v0.1.0](https://github.com/aiordanescu/hermes-sqs/tree/v0.1.0).
 
 Anything that can put a message on an SQS queue can then talk to your agent, without opening a port at home: a script, a
@@ -37,8 +37,17 @@ SQS_SECRET_ACCESS_KEY=<secret>
 `Polling queue requests, replies go to table replies` in the gateway log means it works.
 
 The key is for an IAM user that can do [only what the plugin needs](#security). Both parts are required. The plugin never uses
-AWS credentials it finds on the host (`AWS_ACCESS_KEY_ID`, `~/.aws`, an instance role): with several Hermes profiles on one
-machine, those can belong to another AWS account. Without its own key it refuses to connect and to send.
+AWS credentials it finds on the host (`AWS_ACCESS_KEY_ID`, `AWS_BEARER_TOKEN_SQS`, `~/.aws`, an instance role): with several Hermes
+profiles on one machine, those can belong to another AWS account. Without its own key it refuses to connect and to send.
+
+The host also has no say in where messages go. Endpoint URLs, region, profile, FIPS and dual-stack are ignored, in `AWS_*` variables
+and in `~/.aws`. The plugin talks to the regular AWS address of its region, or to the FIPS ones for
+everything when one of your queue URLs starts with `https://sqs-fips.`. The machine's proxies, CA bundles
+(`AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`) and TLS key logging settings still apply.
+Since 0.5.1, set the CA bundle with one of those variables because the plugin ignores `ca_bundle` in `~/.aws/config`.
+
+**Updating from 0.5.0 or earlier:** if you relied on one of those settings, note that the region now comes from the queue URL or
+`SQS_REGION`, and that another endpoint, such as LocalStack, can't be set any more.
 
 **Updating from 0.4 or earlier:** if you relied on the host's AWS credentials, set both keys before you restart the gateway.
 
@@ -58,7 +67,7 @@ Settings go in the environment or in `config.yaml`. The environment wins.
 | `SQS_REPLY_TABLE` | `reply_table` | none | Or put them in this DynamoDB table (not both) |
 | `SQS_REPLY_TTL_SECONDS` | `reply_ttl_seconds` | `86400` | Lifetime of a table item |
 | `SQS_OUTBOUND_QUEUE_URL` | `outbound_queue_url` | none | Queue for [messages of its own](#messages-of-its-own) |
-| `SQS_REGION` | `region` | from the queue URL | AWS region |
+| `SQS_REGION` | `region` | from the queue URL | AWS region. Required when the queue URL does not name it, as with a VPC endpoint |
 | `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | | required | AWS key for this plugin, never taken from the host |
 | `SQS_MAX_CONCURRENCY` | `max_concurrency` | `4` | Messages held at once, running or waiting (1-50) |
 | `SQS_MAX_REPLY_CHARS` | `max_reply_chars` | `60000` | Cut longer answers at a sentence end |
@@ -311,7 +320,8 @@ that waits for its answer, it shows how.
 
 ## Tests
 
-No test can reach AWS: it is replaced by [moto](https://github.com/getmoto/moto) on `127.0.0.1`, with dummy credentials.
+No test can reach AWS: it is replaced by [moto](https://github.com/getmoto/moto) on `127.0.0.1`, with dummy credentials. The
+plugin reaches it at AWS's real host names, through a local proxy with a certificate of the tests' own.
 
 ```sh
 uv run pytest

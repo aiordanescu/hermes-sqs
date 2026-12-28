@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from aws_proxy import plant
 from conftest import AWS_ENV, PLUGIN_KEYS, ROOT, needs_hermes, wait_for
 
 pytestmark = needs_hermes
@@ -38,7 +39,7 @@ class Gateway:
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.home), "TMPDIR": str(home),
             "PYTHONPATH": os.pathsep.join(paths), "PYTHONUNBUFFERED": "1", **AWS_ENV, **PLUGIN_KEYS,
-            "AWS_ENDPOINT_URL": aws.url, "SQS_QUEUE_URL": queue_url,
+            **aws.proxy.environment(), "SQS_QUEUE_URL": queue_url,
             "SQS_ALLOWED_USERS": queue_url.rpartition("/")[2], **env}
         self.log_path = home / "gateway.log"
         self.process, self.socket_dirs = None, set()
@@ -414,3 +415,21 @@ def test_the_hosts_aws_credentials_are_not_used(aws, model, gateway, missing):
     assert sent.returncode != 0 and missing in sent.stdout + sent.stderr
     assert "Polling queue" not in gw.log() and aws.signers == {}
     assert aws.left(queue) == 1 and aws.left(outbound) == 0
+
+
+def test_a_hostile_host(aws, model, gateway, tmp_path):
+    """Logins, a region and addresses that belong to something else on the machine: the gateway and ``hermes send`` still use
+    the plugin's key, at AWS's own address."""
+    queue, table, outbound = aws.queue(), aws.table(), aws.queue("outbound")
+    aws.put(queue, text="[[say hello]]", request_id="r-1")
+    aws.signers.clear()
+    gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_OUTBOUND_QUEUE_URL=outbound, **plant(tmp_path / "host"))
+    wait_for(lambda: "PutItem" in aws.signers.get("plugin-key", []), 40, "the reply")
+    sent = subprocess.run([sys.executable, "-m", "hermes_cli.main", "send", "--to", "sqs:alert", "hi"], env=gw.env,
+                          cwd=gw.home.parent, capture_output=True, text=True, timeout=60)
+    assert sent.returncode == 0, sent.stdout + sent.stderr
+    gw.stop()
+    assert list(aws.signers) == ["plugin-key"]
+    assert {address for address in aws.proxy.asked if "aws" in address or "planted" in address} == {
+        "sqs.us-east-1.amazonaws.com:443", "dynamodb.us-east-1.amazonaws.com:443"}
+    assert reply(aws, table, "r-1")["text"] == "hello" and aws.left(outbound) == 1

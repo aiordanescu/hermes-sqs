@@ -1,7 +1,7 @@
 name: sqs-platform
 label: Amazon SQS
 kind: platform
-version: 0.5.0
+version: 0.5.1
 requires_hermes: ">=1.1.0"
 description: >
   Amazon SQS gateway adapter for Hermes Agent.
@@ -56,7 +56,7 @@ optional_env:
     prompt: "SQS outbound queue URL (or empty)"
     password: false
   - name: SQS_REGION
-    description: "AWS region (default: taken from the queue URL)"
+    description: "AWS region (default: taken from the queue URL, never from the host)"
     prompt: "AWS region (or empty)"
     password: false
   - name: SQS_MAX_CONCURRENCY

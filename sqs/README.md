@@ -26,7 +26,8 @@ SQS_SECRET_ACCESS_KEY=<secret>
 ```
 
 `SQS_ALLOWED_USERS` is the queue's name. The key is for an IAM user with access to these resources only. Both parts are required:
-the plugin never uses AWS credentials it finds on the host, and without its own key it refuses to connect and to send.
+the plugin never uses AWS credentials, endpoints or a region it finds on the host, and without its own key it refuses to connect
+and to send.
 
 Send a message:
 

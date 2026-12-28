@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import random
 import re
 import sqlite3
@@ -33,7 +34,17 @@ try:
     import boto3
     from boto3.dynamodb.types import TypeSerializer
     from botocore.config import Config
-    from botocore.exceptions import ClientError, NoRegionError
+    from botocore.exceptions import ClientError
+    from botocore.loaders import Loader
+    from botocore.session import Session as BotocoreSession
+
+    class _OwnSession(BotocoreSession):
+        def _register_client_plugins(self, client: Any) -> None:
+            """Don't load the modules that BOTOCORE_EXPERIMENTAL__PLUGINS names. They could change the client at will."""
+
+        def get_auth_token(self, **kwargs: Any) -> None:
+            """Keep AWS_BEARER_TOKEN_* out of the signers, even when botocore asks for a token by service."""
+            return None
     BOTO3_AVAILABLE = True
 except ImportError:
     BOTO3_AVAILABLE = False
@@ -56,7 +67,8 @@ BACKOFF_SECONDS = (1, 2, 5, 10, 30, 60)
 DEFAULT_REPLY_TTL_SECONDS = 86_400
 DEFAULT_MAX_CONCURRENCY = 4
 _TRUTHY = ("1", "true", "yes", "on")
-_REGION_RE = re.compile(r"https://(?:sqs|sqs-fips)\.([a-z0-9-]+)\.amazonaws\.")
+# By the shape of a region's name, so that new regions, dual-stack addresses and AWS's other partitions work too.
+_REGION_RE = re.compile(r"https://sqs(?:-fips)?\.([a-z]+(?:-[a-z]+)+-[0-9]+)\.")
 # Lone surrogates cannot be encoded, and SQS refuses the two noncharacters.
 _UNSENDABLE_RE = re.compile("[\ud800-\udfff\ufffe\uffff]")
 _AUTH_CODES = frozenset({
@@ -149,8 +161,9 @@ class _Turn:
             self.closed = True
 
 
-# (queue name, conversation) -> its one open request, shared by the transport and the hooks.
-_TURNS: dict[tuple[str, str], _Turn] = {}
+# (profile's data folder, queue name, conversation) -> its one open request, shared by the transport and the hooks.
+# Different profiles can have queues of the same name in different AWS accounts.
+_TURNS: dict[tuple[str, str, str], _Turn] = {}
 # Whether Hermes calls this plugin's hooks here. It does not in gateway proxy mode, where another Hermes works.
 _hooks_run = threading.Event()
 
@@ -187,8 +200,11 @@ def _number(value: Any, key: str, low: int, high: int) -> int:
 
 
 def _region(services: Services, settings: PlatformSettings, url: str) -> str:
+    """ValueError when neither the settings nor the queue URL name one: boto3 would take the host's."""
     match = _REGION_RE.match(url)
-    return str(_setting(services, settings, "region")).strip() or (match[1] if match else "")
+    if region := str(_setting(services, settings, "region")).strip() or (match[1] if match else ""):
+        return region
+    raise ValueError("SQS_REGION is not set, and the queue URL does not name a region")
 
 
 def _keys(services: Services) -> dict[str, str]:
@@ -200,12 +216,37 @@ def _keys(services: Services) -> dict[str, str]:
     return {"aws_access_key_id": keys["SQS_ACCESS_KEY_ID"], "aws_secret_access_key": keys["SQS_SECRET_ACCESS_KEY"]}
 
 
+def _clients(region: str, keys: dict[str, str], *names: str, fips: bool, attempts: int, **config: Any) -> list[Any]:
+    """AWS clients that go where the plugin's settings say, with its key, whatever the host is set up for.
+
+    A key alone is not enough. boto3 still reads ~/.aws and the AWS_* variables, and they can send the messages to another
+    address (AWS_ENDPOINT_URL), pick another region or name a profile that does not exist here. So the session variables
+    keep only their defaults. The exception is AWS_CA_BUNDLE: like a proxy, it is how a machine gets out."""
+    lookups = {name: (None, None, *rest) for name, (_, _, *rest) in BotocoreSession.SESSION_VARIABLES.items()
+               if name != "ca_bundle"}
+    lookups |= {name: (None, None, os.devnull, None) for name in ("config_file", "credentials_file")}
+    core = _OwnSession(session_vars=lookups)
+    # Without this, ~/.aws/models can replace what botocore knows about a service, its addresses included.
+    core.register_component("data_loader", Loader([Loader.BUILTIN_DATA_PATH], include_default_search_paths=False))
+    session = boto3.session.Session(botocore_session=core, region_name=region, **keys)
+    options = Config(
+        ignore_configured_endpoint_urls=True, use_fips_endpoint=fips, connect_timeout=5,
+        retries={"mode": "standard", "max_attempts": attempts}, **config)
+    return [session.client(name, config=options) for name in names]
+
+
 def _voice(services: Services, settings: PlatformSettings) -> bool:
     return str(_setting(services, settings, "voice_style")).strip().lower() in _TRUTHY
 
 
 def _outbound_url(services: Services, settings: PlatformSettings) -> str:
     return str(_setting(services, settings, "outbound_queue_url")).strip()
+
+
+def _fips(services: Services, settings: PlatformSettings) -> bool:
+    """One queue with a FIPS address is enough to use them for everything, also for the table, which has no URL."""
+    return any(str(_setting(services, settings, key)).strip().startswith("https://sqs-fips.")
+               for key in ("queue_url", "reply_queue_url", "outbound_queue_url"))
 
 
 # -- Messages of the agent's own ----------------------------------------------
@@ -240,16 +281,15 @@ async def _send_outbound(services: Services, message: Outbound, settings: Platfo
     except (TypeError, ValueError) as exc:
         return refuse(f"Bad SQS setting: {exc}")
     try:
-        keys = _keys(services)
+        keys, region, fips = _keys(services), _region(services, settings, url), _fips(services, settings)
     except ValueError as exc:
         return refuse(str(exc))
     record = outbound_record(message.chat_id, *cut_at_sentence(text, limit))
     fifo = {"MessageGroupId": record["kind"], "MessageDeduplicationId": record["id"]}
 
     def put() -> None:
-        session = boto3.session.Session(region_name=_region(services, settings, url) or None, **keys)
-        config = Config(connect_timeout=5, read_timeout=10, retries={"mode": "standard", "max_attempts": 3})
-        session.client("sqs", config=config).send_message(
+        sqs, = _clients(region, keys, "sqs", fips=fips, attempts=3, read_timeout=10)
+        sqs.send_message(
             QueueUrl=url, MessageBody=json.dumps(record, ensure_ascii=False),
             MessageAttributes={"kind": {"DataType": "String", "StringValue": record["kind"]}},
             **(fifo if url.endswith(".fifo") else {}))
@@ -288,11 +328,13 @@ class SqsTransport:
         self._services, self._settings = services, settings
         self._queue_url = text("queue_url")
         self._queue = _queue_name(self._queue_url)
+        self._scope = (str(services.data_dir), self._queue)
         self._reply_queue_url = text("reply_queue_url")
         self._reply_table = text("reply_table")
-        self._region = _region(services, settings, self._queue_url)
+        self._use_fips = _fips(services, settings)
         self._voice = _voice(services, settings)
         self._keys: Optional[dict[str, str]] = None
+        self._region = ""
         self._config_error = ""
 
         def number(key: str, default: int, low: int, high: int) -> int:
@@ -314,6 +356,7 @@ class SqsTransport:
             self._config_error = "The outbound queue must be a queue of its own"
         try:
             self._keys = _keys(services)
+            self._region = _region(services, settings, self._queue_url)
         except ValueError as exc:
             self._config_error = self._config_error or str(exc)
         self._store = RequestStore(services.data_dir)
@@ -348,8 +391,6 @@ class SqsTransport:
             await asyncio.to_thread(self._store.open, self._services.legacy_data_dir)
             await self._report_interrupted()
         except Exception as exc:
-            if isinstance(exc, NoRegionError):
-                return await self._refuse("SQS_REGION is not set", retryable=False)
             what = "Cannot open the request store" if isinstance(exc, (sqlite3.Error, OSError)) else (
                 f"Cannot use SQS queue {self._queue}")
             return await self._refuse(f"{what}: {_error_code(exc)}", retryable=True)
@@ -366,11 +407,11 @@ class SqsTransport:
         return False
 
     def _make_clients(self) -> tuple[Any, Any]:
-        session = boto3.session.Session(region_name=self._region or None, **self._keys)
-        config = Config(connect_timeout=5, read_timeout=self.WAIT_SECONDS + 10,
-                        retries={"mode": "standard", "max_attempts": 2}, max_pool_connections=self._slots + 10)
-        dynamodb = session.client("dynamodb", config=config) if self._reply_table else None
-        return session.client("sqs", config=config), dynamodb
+        names = ("sqs", "dynamodb") if self._reply_table else ("sqs",)
+        sqs, *dynamodb = _clients(
+            self._region, self._keys, *names, fips=self._use_fips, attempts=2,
+            read_timeout=self.WAIT_SECONDS + 10, max_pool_connections=self._slots + 10)
+        return sqs, dynamodb[0] if dynamodb else None
 
     async def disconnect(self) -> None:
         self._closing.set()
@@ -386,7 +427,7 @@ class SqsTransport:
                 task.cancel()
 
     def _open_turns(self) -> list[_Turn]:
-        return [turn for (queue, _), turn in list(_TURNS.items()) if queue == self._queue]
+        return [turn for key, turn in list(_TURNS.items()) if key[:2] == self._scope]
 
     async def _call(self, fn: Callable, **kwargs: Any) -> Any:
         """Run a blocking boto3 call in a daemon thread: an executor thread stuck in a 20-second long poll
@@ -539,7 +580,7 @@ class SqsTransport:
     # -- Running ------------------------------------------------------------
 
     async def _run(self, receipt: str, request: Request, receives: int, heartbeat: asyncio.Task) -> None:
-        key = (self._queue, request.conversation_id)
+        key = (*self._scope, request.conversation_id)
         turn = _TURNS[key] = _Turn(request, self._store)
         try:
             if not await self._start(turn):
@@ -641,7 +682,7 @@ class SqsTransport:
         not swallowed: Hermes skips the final reply when it believes the same text was already delivered."""
         if message.chat_id != self._queue and message.chat_id in KINDS:  # from a scheduled job
             return await _send_outbound(self._services, message, self._settings)
-        turn = _TURNS.get((self._queue, message.thread_id or "")) if message.chat_id == self._queue else None
+        turn = _TURNS.get((*self._scope, message.thread_id or "")) if message.chat_id == self._queue else None
         if turn is not None and isinstance(message.payload, ApprovalCard):
             task = asyncio.create_task(self._deny(turn.request.conversation_id))
             self._denials.add(task)
@@ -787,10 +828,10 @@ plugin = Plugin()
 def _hook_turn(ctx: HookContext) -> Optional[_Turn]:
     """The request the calling hook's agent is working on."""
     try:
-        origin = ctx.session.origin
+        origin, folder = ctx.session.origin, str(ctx.services.data_dir)
     except RuntimeError:  # no session bound
         return None
-    return _TURNS.get((origin.chat_id, origin.thread_id)) if origin is not None else None
+    return _TURNS.get((folder, origin.chat_id, origin.thread_id)) if origin is not None else None
 
 
 @plugin.on(turn_hooks.before_start)
