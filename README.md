@@ -46,6 +46,9 @@ everything when one of your queue URLs starts with `https://sqs-fips.`. The mach
 (`AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`) and TLS key logging settings still apply.
 Since 0.5.1, set the CA bundle with one of those variables because the plugin ignores `ca_bundle` in `~/.aws/config`.
 
+**Updating from 0.5.1 or earlier?** Wait until nothing is running. A request waiting behind a running turn
+[can run twice](#plugin-reloads).
+
 **Updating from 0.5.0 or earlier:** if you relied on one of those settings, note that the region now comes from the queue URL or
 `SQS_REGION`, and that another endpoint, such as LocalStack, can't be set any more.
 
@@ -139,7 +142,7 @@ Unknown fields make a message malformed, so a misspelled `expires_at` can't turn
 Text such as `/new` or `yes` is only text, never a Hermes command or an approval.
 
 Set your own `request_id` whenever you want a reply, and never reuse one: a second message with the same id is dropped,
-whatever it says.
+whatever it says. See [plugin reloads](#plugin-reloads) for exceptions.
 
 ### Cancel
 
@@ -152,6 +155,7 @@ To stop a request, put its `request_id` in `cancel`, with the same `conversation
 A request that waits never runs, not even when the cancel arrives first. A running turn is stopped the way Hermes' `/stop` does
 it, including the commands and subagents it started. What the agent already did stays done. The request's outcome is then
 `cancelled`; if it was over before, its outcome stays as it is. The cancel message has no outcome of its own.
+See [plugin reloads](#plugin-reloads) for when the last cancellation check can be missed.
 
 ## Reply
 
@@ -177,10 +181,10 @@ yourself if it matters.
 | Code | Meaning | Did the agent act? |
 | --- | --- | --- |
 | `malformed` | The request was not valid | No |
-| `expired` | It expired before work began | No |
-| `not_run` | Hermes did not run it | No |
+| `expired` | It expired before work began | No, with [two exceptions](#limits) |
+| `not_run` | Hermes did not run it | No, with [two exceptions](#limits) |
 | `agent_failed` | The turn failed, for example a provider error | Maybe |
-| `interrupted` | The gateway stopped or crashed during the turn | Maybe |
+| `interrupted` | The turn was stopped or the plugin could not confirm how it ended | Maybe |
 | `cancelled` | A `cancel` message stopped it | Maybe |
 | `empty_reply` | The agent finished without an answer | Maybe |
 
@@ -225,9 +229,9 @@ the request or reply queue. Every new conversation's system prompt gets a short 
 - **At most one run per `request_id`.** The plugin records the id in a local SQLite file right before the first model call and
   never starts it again, also after a restart. It is kept for 15 days; SQS keeps a message for at most 14. The file is
   `requests.db` under `~/.hermes/plugin-data/`. If you delete it, or run two gateways with different Hermes homes on one
-  queue, this guarantee is gone.
+  queue, this guarantee is gone. See also the exceptions during [plugin reloads](#plugin-reloads).
 - **Never late.** `expires_at` is checked when its turn comes and again right before the first model call. It limits when
-  work may start, not how long it takes.
+  work may start, not how long it takes. A [plugin reload](#plugin-reloads) can skip the second check.
 - **One at a time per conversation.** Different conversations run side by side. A standard queue doesn't keep order.
 - **One outcome per request.** The table keeps the first one. A reply queue can receive the same outcome twice if the
   connection breaks at the wrong moment.
@@ -239,9 +243,15 @@ What happens to a message:
    Malformed and expired ones are recorded and deleted too, so they never loop.
 3. The agent runs, then the outcome is stored locally and delivered. A failed delivery is retried until it works.
 
-If Hermes turns the message away before step 2 is done, for example while it shuts down, the message goes back to the queue for
-5 to 60 seconds. After 8 deliveries the outcome is `not_run`. If the queue has a dead-letter queue, set its `maxReceiveCount`
-above 8.
+If Hermes turns the message away before step 2 is done, for example while it is paused or at its session limit, the message goes
+back to the queue for 5 to 60 seconds. After 8 deliveries the outcome is `not_run`. In two cases it gets no second chance:
+
+- The gateway hasn't run a turn in this profile since it started. Then the outcome is `not_run` at once, because an answer from another
+  Hermes (proxy mode) looks just like a notice.
+- Hermes ignores the new attempts. It does so after some other notices, such as the one for maintenance, and at the session
+  limit in a profile that isn't the gateway's main one.
+
+If the queue has a dead-letter queue, set its `maxReceiveCount` above 8.
 
 If the gateway crashes:
 
@@ -256,13 +266,36 @@ AWS errors: outages and throttling are retried with growing pauses of up to a mi
 show up as the platform's error state, and Hermes keeps trying to reconnect. Missing rights on the reply target only show
 up in the log, at the first reply.
 
+### Plugin reloads
+
+Updating this plugin gives running turns `agent.restart_drain_timeout` seconds to finish. The default is 0, so
+they are cut short and reported as `interrupted`. The old version can still answer waiting requests during that
+time. The new version takes the rest. If the adapter disconnects after handing a request to Hermes but before
+its turn starts, redelivery to the same gateway process gives `interrupted`.
+Reloading another plugin leaves this adapter running, including for scheduled messages.
+
+The first update from 0.5.1 or earlier cuts a running turn short even if it finishes in time. A request waiting
+behind it in the same conversation can run twice and get its answer minutes late. The same can happen if you turn
+the plugin off during a turn and back on before it ends.
+
+Whenever Hermes reloads plugins, their hooks are absent for a moment. A turn that starts just then can miss the
+last check for expiry and cancellation. It is reported as `interrupted` even if it ran. It can run again only
+if the gateway also stops or crashes during that turn.
+
 ## Limits
 
 - `max_concurrency` counts waiting messages too, so many messages in one conversation can hold up the others, and a `cancel`.
 - It doesn't work in Hermes' proxy mode, where it can't tell an answer from a failure. With `GATEWAY_PROXY_URL` it refuses to
-  start. It can't see `gateway.proxy_url` in `config.yaml`; there every request ends as `not_run`, although it may have run.
+  start. It can't see `gateway.proxy_url` in `config.yaml`; there requests end as `not_run` or `expired`, although they may
+  have run. The same goes for a route (`gateway.profile_routes`) to another profile.
+- Reasoning and the runtime footer, if you turned them on for display, are left out of the reply. The plugin can't tell them
+  apart from an answer that Hermes changed, for example to hide a secret or to take out the address of an image or the path
+  of a file, or when the model runs through the Codex app server. Then they come along. An empty answer from the Codex app
+  server arrives as Hermes' own notice.
 - A request has one answer and nothing after it. Background tasks can't report back to it; for later news, use
   [a message of its own](#messages-of-its-own).
+- Leave `plugins.isolation` at its default, `in_process`. With `host`, requests go unanswered once Hermes has reloaded its
+  plugins, until the gateway restarts.
 - Hermes waits for subagents within the turn, unless you turned on `display.interim_assistant_messages` for everything. Then
   turn it off for this platform, or the answer is only "I started a subagent":
 

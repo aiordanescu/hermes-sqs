@@ -8,7 +8,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -34,6 +36,7 @@ class Gateway:
             "agent": {"api_max_retries": 1},
         }
         settings.update(config or {})
+        self.settings = settings
         (self.home / "config.yaml").write_text(json.dumps(settings))  # JSON is YAML
         paths = [p for p in sys.path if p and not p.startswith(str(ROOT))]
         self.env = {
@@ -75,6 +78,21 @@ class Gateway:
         path = next(self.home.glob("plugin-data/*/requests.db"))
         with sqlite3.connect(path) as conn:
             return dict(conn.execute("SELECT request_id, state FROM requests"))
+
+    def hermes(self, *args):
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=self.env, cwd=self.home.parent,
+                              capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout + done.stderr
+
+    def schedule_alert(self):
+        script = self.home / "scripts" / "door.sh"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("echo The door is open.\n")
+        code, output = self.hermes("cron", "create", "--name", "door", "--script", "door.sh", "--no-agent",
+                                   "--deliver", "sqs:alert", "0 0 1 1 *")
+        assert code == 0, output
+        jobs = json.loads((self.home / "cron" / "jobs.json").read_text())
+        return (jobs["jobs"] if isinstance(jobs, dict) else jobs)[0]["id"]
 
 
 @pytest.fixture
@@ -134,6 +152,67 @@ def test_answers_and_follow_ups(aws, model, gateway):
     wait_for(lambda: set(gw.rows().values()) == {"done"}, what="the outcomes")
     assert "quick" in gw.plugin_log()
     assert "[[" not in gw.plugin_log() and "The answer is 42" not in gw.plugin_log()
+
+
+def test_codex_app_server_reply(aws, model, gateway, tmp_path):
+    """This runtime returns an answer without going through Hermes' turn finalizer."""
+    codex = tmp_path / "codex"
+    codex.write_text("""#!/usr/bin/env -S python3 -I
+import json, sys
+
+if "--version" in sys.argv:
+    print("codex-cli 0.150.0")
+    sys.exit()
+
+def send(**message):
+    print(json.dumps(message), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "thread/start":
+        send(id=request["id"], result={"thread": {"id": "thread"}})
+    elif request["method"] == "turn/start":
+        turn = {"id": "turn"}
+        ids = {"threadId": "thread", "turnId": "turn"}
+        send(id=request["id"], result={"turn": turn})
+        send(method="turn/started", params={**ids, "turn": turn})
+        send(method="item/completed", params={**ids, "item": {"type": "agentMessage", "id": "reply", "text": "Yes."}})
+        send(method="turn/completed", params={**ids, "turn": {**turn, "status": "completed"}})
+    else:
+        send(id=request["id"], result={})
+""")
+    codex.chmod(0o700)
+    queue, table = aws.queue(), aws.table()
+    gateway(queue, SQS_REPLY_TABLE=table, config={
+        "model": {"provider": "fake", "default": "fake", "openai_runtime": "codex_app_server",
+                  "codex_bin": str(codex), "context_length": 200_000},
+        "providers": {"fake": {"base_url": model.url, "api_key": "none", "default_model": "fake"}}})
+    aws.put(queue, text="Ready?", request_id="r-1")
+    item = reply(aws, table, "r-1")
+    assert (item["status"], item["text"], model.turns) == ("ok", "Yes.", []), item
+
+
+def test_requests_that_hermes_turns_away_run_later(aws, model, gateway):
+    """During hermes pause and at the limit for sessions."""
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table, config={"max_concurrent_sessions": 1})
+    aws.put(queue, text="[[say hello]]", request_id="a-0", conversation_id="a")
+    assert reply(aws, table, "a-0")["text"] == "hello"
+    assert gw.hermes("pause")[0] == 0
+    aws.put(queue, text="[[say resumed]]", request_id="a-1", conversation_id="a")
+    wait_for(lambda: "did not take request a-1" in gw.plugin_log(), what="the refusal")
+    assert gw.hermes("resume")[0] == 0
+    item = reply(aws, table, "a-1")
+    assert (item["status"], item["text"]) == ("ok", "resumed")
+    aws.put(queue, text="[[slow 6 first]]", request_id="a-2", conversation_id="b")
+    wait_for(lambda: "slow 6 first" in model.turns, what="the slow turn")
+    aws.put(queue, text="[[say second]]", request_id="a-3", conversation_id="c")
+    assert reply(aws, table, "a-2")["text"] == "first"
+    item = reply(aws, table, "a-3")
+    assert (item["status"], item["text"]) == ("ok", "second") and "did not take request a-3" in gw.plugin_log()
+    assert sorted(model.turns) == ["say hello", "say resumed", "say second", "slow 6 first"]
 
 
 def test_overlapping_requests(aws, model, gateway):
@@ -317,6 +396,197 @@ def test_clean_stop_in_the_middle_of_a_turn(aws, model, gateway):
     assert aws.messages(replies) == []
 
 
+def hold_answer(model, text):
+    answer, reloaded = model.answer, threading.Event()
+
+    def during_reload(body):
+        result = answer(body)
+        if result[1] and result[1].get("content") == text:
+            reloaded.wait(30)
+        return result
+    model.answer = during_reload
+    return reloaded
+
+
+def test_installing_another_plugin_keeps_the_adapter_running(aws, model, gateway):
+    from gateway.control_socket import query_gateway_control, reload_gateway_plugins
+    queue, table, outbound = aws.queue(), aws.table(), aws.queue("outbound")
+    gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_OUTBOUND_QUEUE_URL=outbound,
+                 config={"plugins": {"enabled": ["sqs-platform", "other"]}})
+    job = gw.schedule_alert()
+    reloaded = hold_answer(model, "first")
+    aws.put(queue, text="[[say first]]", request_id="r-1", conversation_id="a")
+    wait_for(lambda: "say first" in model.turns and not aws.left(queue), what="the running turn")
+    aws.put(queue, text="[[say second]]", request_id="r-2", conversation_id="a")
+    wait_for(lambda: aws.held(queue) == 1, what="the waiting request")
+
+    other = gw.home / "plugins" / "other"
+    other.mkdir()
+    (other / "plugin.yaml").write_text("name: other\nversion: 0.0.1\ndescription: Other plugin\n")
+    (other / "__init__.py").write_text("def register(ctx):\n    pass\n")
+    result = reload_gateway_plugins(gw.home)
+    reloaded.set()
+    assert result and result["reloaded"] and "other" in result["plugins"], result
+    assert result["platforms_restarted"] == [] and gw.log().count("Polling queue") == 1
+    aws.put(queue, text="[[say third]]", request_id="r-3", conversation_id="b")
+    assert [reply(aws, table, key)["text"] for key in ("r-1", "r-2", "r-3")] == ["first", "second", "third"]
+    assert sorted(model.turns) == ["say first", "say second", "say third"]
+
+    # Reload the other plugin once more with the queue idle.
+    (other / "__init__.py").write_text("def register(ctx):\n    pass\n# Updated\n")
+    result = reload_gateway_plugins(gw.home)
+    assert result and result["reloaded"] and result["platforms_restarted"] == [], result
+    assert result["adapters_rewired"] == 1 and gw.log().count("Polling queue") == 1
+
+    # The gateway must send it itself. A standalone retry would hide a broken live adapter.
+    result = query_gateway_control(gw.home, "cron-run-now", params={"home": str(gw.home), "job_id": job})
+    assert result and result["body"]["claimed"], result
+    message, = wait_for(lambda: aws.messages(outbound), what="the scheduled message")
+    assert "The door is open." in json.loads(message["Body"])["text"]
+    gw.stop()
+    assert "falling back to standalone" not in gw.log() and "plugin activation has been disposed" not in gw.log()
+    assert "delivered to sqs:alert via live adapter" in gw.log()
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "mid-turn"])
+def test_reinstalling_the_same_files_keeps_the_adapter_running(aws, model, gateway, busy):
+    from gateway.control_socket import reload_gateway_plugins
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table)
+    reloaded = hold_answer(model, "during")
+    if busy:
+        aws.put(queue, text="[[say before]]", request_id="before")
+        assert reply(aws, table, "before")["text"] == "before"
+        aws.put(queue, text="[[say during]]", request_id="during")
+        wait_for(lambda: "say during" in model.turns, what="the running turn")
+
+    # A new import for the hooks, but Hermes keeps the adapter when the bytes are the same.
+    for source in (gw.home / "plugins" / "sqs").glob("*.py"):
+        source.write_bytes(source.read_bytes())
+    result = reload_gateway_plugins(gw.home)
+    reloaded.set()
+    assert result and result["reloaded"] and result["platforms_restarted"] == [], result
+    assert result["adapters_rewired"] == 1 and gw.log().count("Polling queue") == 1
+    if busy:
+        assert reply(aws, table, "during", 10)["text"] == "during"
+    aws.put(queue, text="[[say after]]", request_id="after")
+    assert reply(aws, table, "after", 10)["text"] == "after"
+    assert model.turns == (["say before", "say during"] if busy else []) + ["say after"]
+
+
+def update_plugin(gw):
+    from gateway.control_socket import reload_gateway_plugins
+    with (gw.home / "plugins" / "sqs" / "adapter.py").open("a") as source:
+        source.write("\n# New revision\n")
+    result = reload_gateway_plugins(gw.home)
+    assert result and result["reloaded"] and result["platforms_restarted"] == ["sqs"], result
+
+
+def test_two_plugin_updates_during_a_turn(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_MAX_REPLY_CHARS="16",
+                 config={"agent": {"api_max_retries": 1, "restart_drain_timeout": 8},
+                         "display": {"show_reasoning": True, "runtime_footer": {"enabled": True}}})
+    answer, finish = model.answer, threading.Event()
+
+    def during_reload(body):
+        result = answer(body)
+        if result[1] and result[1].get("content") == "short":
+            wait_for(lambda: "sqs waits for" in gw.log(), 10, "the old adapter to drain")
+            result[1]["reasoning_content"] = "This is reasoning, not the answer."
+        if result[1] and result[1].get("content") == "long":
+            finish.wait(15)
+        return result
+    model.answer = during_reload
+    aws.put(queue, text="[[say long]]", request_id="long", conversation_id="a")
+    wait_for(lambda: "say long" in model.turns, what="the long turn")
+    aws.put(queue, text="[[say short]]", request_id="short", conversation_id="b")
+    wait_for(lambda: "say short" in model.turns and not aws.left(queue), what="both running turns")
+    aws.put(queue, text="[[say waiting]]", request_id="waiting", conversation_id="b")
+    wait_for(lambda: aws.held(queue) == 1, what="the waiting request")
+
+    drain = time.monotonic()
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = pool.submit(update_plugin, gw)
+            wait_for(lambda: "sqs waits for" in gw.log(), 10, "the old adapter to drain")
+            drain = time.monotonic()
+            aws.put(queue, text="[[say during]]", request_id="during", conversation_id="c")
+            for name in ("short", "waiting", "during"):
+                item = reply(aws, table, name, 6)
+                assert item["text"] == name and not item["truncated"], item
+            before = gw.log().count("Re-wired plugin handlers")
+            second = pool.submit(update_plugin, gw)
+            wait_for(lambda: gw.log().count("Re-wired plugin handlers") > before, 5, "the second reload")
+            assert not first.done() and not aws.item(table, "long")
+        finally:
+            # Every 0.5 s Hermes looks whether the model still works. If not, it stops the adapter, even when the
+            # answer is still on its way there. End the last turn right after a look.
+            time.sleep((drain + 0.1 - time.monotonic()) % 0.5)
+            finish.set()
+        first.result()
+        second.result()
+    assert reply(aws, table, "long", 5)["text"] == "long"
+    assert sorted(model.turns) == ["say during", "say long", "say short", "say waiting"]
+    assert not aws.left(queue) and "disconnect error" not in gw.log()
+
+
+def test_plugin_update_without_a_drain(aws, model, gateway):
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_MAX_CONCURRENCY="2")
+    aws.put(queue, text="[[slow 30 cut short]]", request_id="r-long", conversation_id="a")
+    wait_for(lambda: "slow 30 cut short" in model.turns and not aws.left(queue), what="the running turn")
+    aws.put(queue, text="[[say second]]", request_id="r-waiting", conversation_id="a")
+    wait_for(lambda: aws.held(queue) == 1, what="the waiting request")
+    update_plugin(gw)
+    assert gw.log().count("Polling queue") == 2 and "disconnect error" not in gw.log()
+    assert reply(aws, table, "r-long", 5)["error"]["code"] == "interrupted"
+    assert reply(aws, table, "r-waiting", 12)["text"] == "second"
+    wait_for(lambda: gw.rows() == {"r-long": "done", "r-waiting": "done"}, what="both outcomes")
+    assert model.turns == ["slow 30 cut short", "say second"] and not aws.left(queue)
+
+
+def test_disabling_the_plugin_does_not_start_a_request_without_hooks(aws, model, gateway):
+    from gateway.control_socket import reload_gateway_plugins
+    queue, table = aws.queue(), aws.table()
+    gw = gateway(queue, SQS_REPLY_TABLE=table, GATEWAY_ALLOWED_USERS=queue.rpartition("/")[2],
+                 config={"agent": {"api_max_retries": 1, "restart_drain_timeout": 4}})
+    answer, seen = model.answer, []
+
+    def record(body):
+        # Without the plugin a turn can reach the endpoint without tools and look like a side call.
+        for message in body["messages"]:
+            if message["role"] == "user" and "[[say late" in str(message["content"]):
+                seen.append(message["content"])
+        return answer(body)
+    model.answer = record
+    aws.put(queue, text="[[slow 30 cut short]]", request_id="r-stop", conversation_id="a")
+    wait_for(lambda: "slow 30 cut short" in model.turns and not aws.left(queue), what="the running turn")
+    path = gw.home / "config.yaml"
+    path.write_text(json.dumps({**gw.settings, "plugins": {"disabled": ["sqs-platform"]}}))
+    with ThreadPoolExecutor(1) as pool:
+        reload = pool.submit(reload_gateway_plugins, gw.home)
+        wait_for(lambda: "sqs waits for" in gw.log(), what="the gateway to drain the old adapter")
+        aws.put(queue, text="[[say later]]", request_id="r-later", conversation_id="b")
+        aws.put(queue, text="[[say late]]", request_id="r-expired", conversation_id="c", expires_at=time.time() + 2)
+        wait_for(lambda: aws.held(queue) == 2, 3, "both requests during the drain")
+        result = reload.result()
+    assert result and result["reloaded"] and result["platforms_restarted"] == [], result
+    assert result["adapters_rewired"] == 0 and not result["platforms_pending"], result
+    assert reply(aws, table, "r-stop", 5)["error"]["code"] == "interrupted"
+    assert not seen and model.turns == ["slow 30 cut short"] and aws.left(queue) == 2
+    assert gw.rows() == {"r-stop": "done"}
+
+    path.write_text(json.dumps(gw.settings))
+    result = reload_gateway_plugins(gw.home)
+    assert result and result["reloaded"] and result["platforms_restarted"] == [], result
+    assert result["adapters_rewired"] == 1 and gw.log().count("Polling queue") == 2, result
+    assert reply(aws, table, "r-later", 12)["text"] == "later"
+    assert reply(aws, table, "r-expired", 5)["status"] == "expired"
+    assert not any("[[say late]]" in str(text) for text in seen)
+    assert model.turns == ["slow 30 cut short", "say later"] and not aws.left(queue)
+
+
 def test_voice_style_and_user_display_settings(aws, model, gateway):
     """Settings from config.yaml only. The answer stays clean when the user turned on progress, commentary,
     reasoning and streaming."""
@@ -365,27 +635,15 @@ def test_messages_of_its_own(aws, model, gateway):
     queue, table, outbound = aws.queue(), aws.table(), aws.queue("outbound")
     gw = gateway(queue, SQS_REPLY_TABLE=table, SQS_OUTBOUND_QUEUE_URL=outbound)
 
-    def hermes(*args):
-        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=gw.env, cwd=gw.home.parent,
-                              capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
-        return done.returncode, done.stdout + done.stderr
-
     def sent():
         return [(body["kind"], body["text"]) for body in (json.loads(m["Body"]) for m in aws.messages(outbound))]
 
-    code, output = hermes("send", "--to", "sqs:notification", "The backup is done.")
+    code, output = gw.hermes("send", "--to", "sqs:notification", "The backup is done.")
     assert code == 0 and sent() == [("notification", "The backup is done.")], output
-    code, output = hermes("send", "--to", "sqs:somewhere", "Hello?")
+    code, output = gw.hermes("send", "--to", "sqs:somewhere", "Hello?")
     assert code != 0 and sent() == [], output
 
-    script = gw.home / "scripts" / "door.sh"
-    script.parent.mkdir(exist_ok=True)
-    script.write_text("echo The door is open.\n")
-    code, output = hermes("cron", "create", "--name", "door", "--script", "door.sh", "--no-agent",
-                          "--deliver", "sqs:alert", "0 0 1 1 *")
-    assert code == 0, output
-    jobs = json.loads((gw.home / "cron" / "jobs.json").read_text())
-    code, output = hermes("cron", "run", (jobs["jobs"] if isinstance(jobs, dict) else jobs)[0]["id"])
+    code, output = gw.hermes("cron", "run", gw.schedule_alert())
     assert code == 0, output
     kind, text = wait_for(sent, 30, "the scheduled message")[0]
     assert kind == "alert" and "The door is open." in text

@@ -1,6 +1,6 @@
 [project]
 name = "hermes-sqs"
-version = "0.5.1"
+version = "0.5.2"
 description = "Amazon SQS platform plugin for Hermes Agent"
 readme = "README.md"
 license = "MIT"

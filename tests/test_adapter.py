@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -54,6 +55,42 @@ class Secrets(dict):
         return super().get(*args)
 
 
+class Services:
+    """Hermes disposes the activation before disconnecting the old adapter."""
+
+    def __init__(self, secrets, folder, legacy):
+        from sqs import adapter
+        self._secrets, self._folder, self._legacy = secrets, folder, legacy
+        self.disposed = False
+        self.cleanups = []
+        if adapter.plugin.initializer:
+            adapter.plugin.initializer(SimpleNamespace(services=self, on_cleanup=self.cleanups.append))
+
+    def dispose(self):
+        while self.cleanups:
+            self.cleanups.pop()()
+        self.disposed = True
+
+    def check(self):
+        if self.disposed:
+            raise RuntimeError("plugin activation has been disposed")
+
+    @property
+    def secrets(self):
+        self.check()
+        return self._secrets
+
+    @property
+    def data_dir(self):
+        self.check()
+        return self._folder
+
+    @property
+    def legacy_data_dir(self):
+        self.check()
+        return self._legacy
+
+
 @pytest.fixture
 def make(aws, tmp_path, monkeypatch):
     """Factory: ``make(queue_url, **extra)`` gives a transport for the queue."""
@@ -62,17 +99,20 @@ def make(aws, tmp_path, monkeypatch):
     for name, value in aws.proxy.environment().items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(adapter, "BACKOFF_SECONDS", (0.1,))
-    adapter._hooks_run.clear()
+    profiles = []
 
     def build(queue_url, secrets=None, folder="data", **extra):
-        services = SimpleNamespace(secrets=Secrets({**PLUGIN_KEYS, **(secrets or {})}),
-                                   data_dir=tmp_path / folder, legacy_data_dir=tmp_path / "old")
+        services = Services(Secrets({**PLUGIN_KEYS, **(secrets or {})}), tmp_path / folder, tmp_path / "old")
+        profiles.append(services)
         one = adapter.SqsTransport(services, PlatformSettings(enabled=True, extra={"queue_url": queue_url, **extra}))
+        one.profile = services
         one.WAIT_SECONDS, one.REPLY_RETRY_SECONDS, one.SETTLE_SECONDS = 1, (), 0
         return one
 
     yield build
     adapter._TURNS.clear()
+    for services in profiles:
+        services.dispose()
 
 
 def hook(name, transport, conversation="c", **event):
@@ -87,7 +127,7 @@ def hook(name, transport, conversation="c", **event):
     if name == "start":
         event = {"is_first_turn": True, **event}
     origin = SimpleNamespace(platform="sqs", chat_id=transport._queue, thread_id=conversation)
-    context = SimpleNamespace(session=SimpleNamespace(origin=origin), services=transport._services)
+    context = SimpleNamespace(session=SimpleNamespace(origin=origin), services=transport.profile)
     return function(context, kind(**{"platform": "sqs", "turn_id": "t-1", **event}))
 
 
@@ -387,14 +427,14 @@ async def one_request(aws, adapter, host, table="", **fields):
         await adapter.disconnect()
 
 
-def brain(adapter, *steps):
+def brain(adapter, *steps, **fields):
     """What Hermes does with one message. ``steps`` are hook names, and texts it sends as the final reply."""
     async def run(message):
         async def work():
             await adapter.processing_started(message.chat_id, message.message_id)
             for step in steps:
                 if isinstance(step, str):
-                    await adapter.send(final(message, step))
+                    await adapter.send(final(message, step, **fields))
                 else:
                     name, event = step
                     await asyncio.to_thread(hook, name, adapter, message.thread_id, **event)
@@ -436,42 +476,125 @@ def test_a_request_is_claimed_and_deleted_before_the_model_runs(aws, make):
     asyncio.run(run())
 
 
-def test_a_request_hermes_turns_away_goes_back_to_the_queue(aws, make, monkeypatch):
-    """While Hermes shuts down it answers with a notice. The request runs at the next delivery."""
-    from sqs import adapter as module
+# What Hermes says when it never started a message.
+NOTICES = {
+    "stopped": "Stopped before this turn started. Your message was not processed.",
+    "other process": "Stopped waiting for another Hermes process on this session. Your message was not processed.",
+    "limit": "Hermes is at the active session limit (2/2). Held by: cli, oldest 3m ago. "
+             "Try again when another session finishes.",
+    "paused": "⏸️ Hermes is paused (maintenance). New work is on hold; run `hermes resume` to pick things back up."}
+
+
+@pytest.mark.parametrize("refused", [*NOTICES, "store"])
+def test_only_a_refused_attempt_gets_a_new_message_id(aws, make, monkeypatch, refused):
+    """Hermes remembers a refusal. After a timeout it may still hold the message."""
+    from hermes_sdk.platform import Media
 
     async def run():
         table = aws.table()
         adapter = make(aws.queue(), reply_table=table)
-        adapter.TURNED_AWAY_SECONDS = (1,)
-        module._hooks_run.set()
-        away = brain(adapter, "The gateway is restarting")
-        works = brain(adapter, ("start", {}), ("reply", {"assistant_response": "Yes."}), ("end", {}), "Yes.")
+        adapter.TURNED_AWAY_SECONDS, adapter.START_SECONDS = (0,), 0.5
         host = Host()
+        hook("start", adapter)  # a hook has run in this profile
 
-        async def first_away(message):
-            await (away if len(host.messages) == 1 else works)(message)
-        host.brain = first_away
-        item = await one_request(aws, adapter, host, table)
-        assert (item["text"], len(host.messages)) == ("Yes.", 2)
+        def fail(*args):
+            raise sqlite3.OperationalError("busy")
+
+        assert await host.connect(adapter)
+        try:
+            aws.put(adapter._queue_url, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages)
+            if refused in NOTICES:
+                await adapter.send(final(host.messages[0], NOTICES[refused]))
+            else:
+                with monkeypatch.context() as patch:
+                    patch.setattr(adapter._store, "claim", fail)
+                    assert hook("start", adapter) is not None
+
+            # The second attempt times out. Only the first is known to be over.
+            await until(lambda: len(host.messages) >= 3, 4)
+            first, second, third = host.messages
+            assert first.message_id == "r-1" and second.message_id.startswith("r-1:")
+            assert third.message_id == second.message_id
+            await adapter.processing_started(third.chat_id, third.message_id)
+            turn, = adapter._open_turns()
+            assert turn.working and hook("start", adapter) is None
+            await adapter.processing_finished(first.chat_id, first.message_id, "cancelled")
+            assert turn.working and not turn.stopped
+            assert not (await adapter.send(final(first, "late"))).success
+            hook("reply", adapter, assistant_response="Yes.")
+            hook("end", adapter)
+            for message in (final(third, payload=Media("document", "report.pdf")), final(third, "Yes.")):
+                assert (await adapter.send(message)).message_id == third.message_id
+            await adapter.processing_finished(third.chat_id, third.message_id, "success")
+            await until(lambda: aws.item(table, "r-1"), 3)
+            assert aws.item(table, "r-1")["text"] == "Yes."
+            assert adapter._store.known(first.message_id) and not adapter._store.known(third.message_id)
+        finally:
+            await adapter.disconnect()
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("hooks_run, receives", [(True, 2), (False, 1)])
-def test_a_request_that_never_runs_gets_an_outcome(aws, make, hooks_run, receives):
-    """After a few deliveries. At once when no hook ever ran here, because then another Hermes may have done it."""
-    from sqs import adapter as module
-
+@pytest.mark.parametrize("folder, receives", [("data", 2), ("other", 1)])
+def test_a_request_that_never_runs_gets_an_outcome(aws, make, folder, receives):
+    """After a few deliveries. At once when no hook ever ran in this profile, because then another Hermes may have
+    done it."""
     async def run():
         table = aws.table()
         adapter = make(aws.queue(), reply_table=table)
         adapter.TURNED_AWAY_SECONDS, adapter.MAX_RECEIVES = (1,), 2
-        if hooks_run:
-            module._hooks_run.set()
-        host = Host(brain=brain(adapter, "private notice"))
+        hook("start", make(aws.queue(), folder=folder), platform="telegram")  # a turn of any platform counts
+        notice = "private notice" if folder == "data" else NOTICES["limit"]  # which can come from a proxy too
+        host = Host(brain=brain(adapter, notice))
         item = await one_request(aws, adapter, host, table)
         assert (item["status"], item["error"]["code"]) == ("error", "not_run")
-        assert "private" not in str(item) and len(host.messages) == receives
+        assert item["text"] == "" and "private" not in str(item) and len(host.messages) == receives
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer", ["The answer from there.", NOTICES["limit"]])
+def test_an_answer_from_another_profile_does_not_free_the_message_id(aws, make, answer):
+    """A route can lead to a profile without this plugin. The model ran there, whatever it answered, and only the
+    same id makes Hermes ignore the next attempt."""
+    async def run():
+        table = aws.table()
+        adapter = make(aws.queue(), reply_table=table)
+        adapter.TURNED_AWAY_SECONDS, adapter.MAX_RECEIVES = (0,), 3
+        hook("start", adapter)
+        host = Host(brain=brain(adapter, answer, metadata={"notify": True, "hermes_profile": "other"}))
+        item = await one_request(aws, adapter, host, table)
+        assert item["error"]["code"] == "not_run"
+        assert [message.message_id for message in host.messages] == ["r-1"] * 3
+    asyncio.run(run())
+
+
+def test_a_dispatched_retry_cannot_run_again_after_disconnect(aws, make):
+
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter, host = make(queue, reply_table=table), Host()
+        adapter.TURNED_AWAY_SECONDS = (0,)
+        hook("start", adapter)
+
+        async def refuse_first(message):
+            if len(host.messages) == 1:
+                await adapter.send(final(message, NOTICES["stopped"]))
+        host.brain = refuse_first
+        assert await host.connect(adapter)
+        aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+        await until(lambda: len(host.messages) == 2)
+        await adapter.disconnect()
+        assert not adapter._store.known("r-1") and aws.left(queue) == 1
+        adapter.profile.dispose()
+        fresh, other = make(queue, reply_table=table), Host()
+        other.brain = brain(fresh, ("start", {}), ("reply", {"assistant_response": "again"}), ("end", {}), "again")
+        assert await other.connect(fresh)
+        try:
+            await until(lambda: aws.item(table, "r-1"), 4)
+            assert not other.messages and aws.item(table, "r-1")["error"]["code"] == "interrupted"
+            assert fresh._store.known("r-1") and not fresh._store.running() and not aws.left(queue)
+        finally:
+            await fresh.disconnect()
     asyncio.run(run())
 
 
@@ -575,6 +698,237 @@ def test_a_disconnect_gives_back_what_did_not_begin_and_reports_what_did(aws, ma
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("reactivated", [False, True])
+def test_disposal_after_dispatch_claims_the_request_even_without_a_start_hook(aws, make, reactivated):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter, host = make(queue, reply_table=table), Host()
+        assert await host.connect(adapter)
+        aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+        await until(lambda: host.messages)
+        await adapter.processing_started(adapter._queue, "r-1")
+        await asyncio.to_thread(adapter.profile.dispose)
+        if reactivated:
+            make(queue)
+        # Processing finished without a start hook. Hermes could have run it in the gap.
+        await adapter.processing_finished(adapter._queue, "r-1", "success")
+        await until(lambda: aws.item(table, "r-1"), 3)
+        await adapter.disconnect()
+        assert aws.item(table, "r-1")["error"]["code"] == "interrupted"
+        assert adapter._store.known("r-1") and not adapter._store.running() and not aws.left(queue)
+    asyncio.run(run())
+
+
+def test_a_late_cleanup_leaves_the_new_hooks_live(aws, make):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter = make(queue, reply_table=table)
+        host = Host()
+        assert await host.connect(adapter)
+        try:
+            fresh = make(queue)
+            adapter.profile.dispose()
+            aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages, 3)
+            message, = host.messages
+            fresh.profile.dispose()
+            newest = make(queue)
+            assert hook("start", newest) is None
+            hook("reply", newest, assistant_response="Yes.")
+            hook("end", newest)
+            assert (await adapter.send(final(message, "Yes."))).success
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+            await until(lambda: aws.item(table, "r-1"))
+            assert aws.item(table, "r-1")["text"] == "Yes."
+        finally:
+            await adapter.disconnect()
+    asyncio.run(run())
+
+
+def test_a_dispatch_refused_during_reload_goes_back_to_the_queue(aws, make):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter = make(queue, reply_table=table)
+        adapter.TURNED_AWAY_SECONDS = (1,)
+
+        async def refused(message):
+            adapter.profile.dispose()
+            adapter.profile = make(queue).profile
+            host.brain = brain(adapter, ("start", {}), ("reply", {"assistant_response": "Yes."}), ("end", {}), "Yes.")
+            raise RuntimeError("Connection closed")
+        host = Host(brain=refused)
+        item = await one_request(aws, adapter, host, table)
+        assert (item["text"], len(host.messages)) == ("Yes.", 2)
+    asyncio.run(run())
+
+
+def test_a_request_waits_for_its_own_profile_to_be_live_again(aws, make):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter, host = make(queue, reply_table=table), Host()
+        assert await host.connect(adapter)
+        try:
+            adapter.profile.dispose()
+            make(queue, folder="another")
+            aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: aws.held(queue) == 1 and adapter._handlers)
+            await asyncio.sleep(0.2)
+            assert not host.messages and not adapter._store.known("r-1")
+            fresh = make(queue)
+            await until(lambda: host.messages)
+            message, = host.messages
+            assert hook("start", fresh) is None
+            hook("reply", fresh, assistant_response="back")
+            hook("end", fresh)
+            assert (await adapter.send(final(message, "back"))).success
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+            await until(lambda: aws.item(table, "r-1"))
+            assert aws.item(table, "r-1")["text"] == "back"
+        finally:
+            await adapter.disconnect()
+    asyncio.run(run())
+
+
+def test_a_failed_reload_does_not_hold_messages_forever(aws, make):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter, host = make(queue, reply_table=table), Host()
+        adapter.START_SECONDS, adapter.TURNED_AWAY_SECONDS, adapter.MAX_RECEIVES = 0.5, (1,), 2
+        assert await host.connect(adapter)
+        try:
+            adapter.profile.dispose()
+            aws.put(queue, text="hi", request_id="wait", conversation_id="a")
+            aws.put(queue, text="hi", request_id="late", conversation_id="b", expires_at=time.time() + 0.3)
+            aws.put(queue, text="hi", request_id="stop", conversation_id="c")
+            await until(lambda: aws.held(queue) == 3, 2)
+            aws.put(queue, cancel="stop", conversation_id="c")
+            await until(lambda: aws.item(table, "stop"), 2)
+            await until(lambda: aws.item(table, "late"), 2)
+            assert not aws.item(table, "wait") and not host.messages
+            await until(lambda: aws.item(table, "wait"), 4)
+            assert not host.messages and not aws.left(queue)
+            for name, error in (("wait", "not_run"), ("late", "expired"), ("stop", "cancelled")):
+                assert aws.item(table, name)["error"]["code"] == error
+        finally:
+            await adapter.disconnect()
+    asyncio.run(run())
+
+
+def test_connect_after_disposal_still_adopts_the_old_store(aws, make):
+    from sqs.store import RequestStore
+
+    async def run():
+        adapter = make(aws.queue())
+        old = RequestStore(adapter.profile.legacy_data_dir)
+        old.open()
+        assert old.claim("r-1", "c")
+        adapter.profile.dispose()
+        assert await Host().connect(adapter)
+        await adapter.disconnect()
+        assert adapter._store.known("r-1") and not adapter._store.running()
+    asyncio.run(run())
+
+
+def test_a_scheduled_message_after_disposal(aws, make):
+    from hermes_sdk.platform import Outbound
+
+    async def run():
+        out = aws.queue("outbound")
+        adapter = make(aws.queue(), {"SQS_OUTBOUND_QUEUE_URL": out}, voice_style=True, max_reply_chars=15)
+        assert await Host().connect(adapter)
+        adapter.profile.dispose()
+        try:
+            receipt = await adapter.send(Outbound("alert", "It is **warm**. And more."))
+            assert receipt.success
+            body = json.loads(aws.messages(out)[0]["Body"])
+            assert (body["text"], body["truncated"]) == ("It is warm.", True)
+            aws.fail(400, "AccessDenied", only="SendMessage")
+            receipt = await adapter.send(Outbound("alert", "Nobody hears this."))
+            assert not receipt.success and "AccessDenied" in receipt.error
+            aws.fail()
+        finally:
+            await adapter.disconnect()
+        assert not (await adapter.send(Outbound("alert", "Too late."))).success
+        assert not aws.messages(out)
+    asyncio.run(run())
+
+
+def test_a_missing_outbound_region_only_prevents_sending(aws, make):
+    from hermes_sdk.platform import Outbound
+
+    async def run():
+        adapter = make(aws.queue(), outbound_queue_url="https://vpce-1.sqs.us-east-1.vpce.amazonaws.com/1/out")
+        assert await Host().connect(adapter)
+        try:
+            receipt = await adapter.send(Outbound("alert", "hi"))
+            assert not receipt.success and receipt.permanent
+            assert receipt.error == "SQS_REGION is not set, and the queue URL does not name a region"
+        finally:
+            await adapter.disconnect()
+    asyncio.run(run())
+
+
+def test_an_obsolete_activation_cannot_offer_or_send_a_message(aws, make):
+    from hermes_sdk.platform import Outbound, PlatformSettings
+    from sqs import adapter
+    services = make(aws.queue()).profile
+    settings = PlatformSettings(enabled=True, extra={"outbound_queue_url": aws.queue("outbound")})
+    services.settings = SimpleNamespace(platform=lambda name: settings)
+    services.dispose()
+    assert adapter._outbound_prompt(None, services) == ""
+    receipt = asyncio.run(adapter._send_outbound(services, Outbound("alert", "hi"), settings))
+    assert not receipt.success and not receipt.permanent
+
+
+def test_cancelled_delivery_stops_only_a_running_worker(aws, make):
+    from sqs import adapter as module
+    from sqs.messages import Request
+
+    async def run():
+        adapter, host = make(aws.queue()), Host()
+        adapter._store.open()
+        adapter._dispatch = host.dispatch
+        for name in ("waiting", "running", "ended", "cancelled"):
+            turn = module._TURNS[*adapter._scope, name] = module._Turn(Request(name, name, "hi"), adapter._store)
+            if name != "waiting":
+                assert turn.begin("t-1")
+            if name == "ended":
+                hook("end", adapter, name)
+            turn.cancelled = name == "cancelled"
+            await adapter.processing_finished(adapter._queue, name, "cancelled")
+        stop, = host.messages
+        assert (stop.kind, stop.text, stop.thread_id) == ("command", "/stop", "running")
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("report, expected", [
+    ({}, "Yes."), ({"failed": True}, "agent_failed"), ({"turn_id": "another"}, "interrupted"), (None, "interrupted")],
+    ids=["already-ended", "failed", "unrelated-report", "no-report"])
+def test_the_final_send_can_finish_after_disposal(aws, make, report, expected):
+    async def run():
+        queue, table = aws.queue(), aws.table()
+        adapter, host = make(queue, reply_table=table), Host()
+        assert await host.connect(adapter)
+        try:
+            aws.put(queue, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages)
+            message, = host.messages
+            await adapter.processing_started(message.chat_id, message.message_id)
+            assert hook("start", adapter) is None
+            hook("reply", adapter, assistant_response="Yes.")
+            if report is not None:
+                hook("end", adapter, **report)
+            adapter.profile.dispose()
+            assert (await adapter.send(final(message, "Yes."))).success
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+            await until(lambda: aws.item(table, "r-1"))
+            record = aws.item(table, "r-1")
+            assert (record["text"] or record["error"]["code"]) == expected
+        finally:
+            await adapter.disconnect()
+    asyncio.run(run())
+
+
 def test_two_profiles_with_the_same_queue_name_stay_apart(aws, make):
     async def run():
         queue, host = aws.queue(), Host()
@@ -615,7 +969,7 @@ def test_only_the_final_reply_of_an_open_request_is_taken(make):
         assert turn.final is None
         assert (await adapter.send(final(asked, "this"))).success and turn.final == "this"
         assert (await adapter.send(final(asked, payload=Media("document", "/tmp/a.pdf")))).success
-        assert turn.attachments == ["/tmp/a.pdf"]
+        assert turn.attachments == [("/tmp/a.pdf", "")]
         assert (await adapter.send(final(asked, payload=ApprovalCard("k", "1", ()), interim=True))).success
         await asyncio.gather(*adapter._denials)
         denial, = host.messages
@@ -699,10 +1053,12 @@ def test_the_last_check_before_the_model(make):
         assert hook("start", adapter) is not None  # no open request
         turn = opened("r-1", expires_at=time.time() + 60)
         assert hook("start", adapter, turn_id="t-1") is None and turn.began and adapter._store.known("r-1")
+        hook("reply", adapter, turn_id="t-1", assistant_response="first answer")
+        assert turn.answer == "first answer"
         assert hook("start", adapter, turn_id="t-2") is None  # Hermes started the same request over
         hook("reply", adapter, turn_id="t-1", assistant_response="old")
         hook("end", adapter, turn_id="t-1", failed=True)
-        assert (turn.answer, turn.ended) == ("", None)
+        assert turn.answer is None and turn.ended is None
         turn.close()
         assert hook("start", adapter) is not None
         turn = opened("r-1")
@@ -719,16 +1075,44 @@ def test_the_last_check_before_the_model(make):
 REPORT = "See /tmp/r.pdf and ![x](https://example.com/a.png) now."
 
 
+def test_a_runtime_that_skips_reply_ready(make):
+    """Hermes' turn observer supplies the end report when the runtime bypasses the finalizer."""
+    from hermes_sdk.hooks import TurnEnded
+    from sqs import adapter as module
+    from sqs.messages import Request
+
+    async def run():
+        adapter = make("https://sqs.us-east-1.amazonaws.com/1/a")
+        turn = module._Turn(Request("r-1", "c", "hi"), None)
+        turn.ended = TurnEnded(turn_exit_reason="early_return", completed=True, interrupted=False, failed=False)
+        turn.final = "Yes."
+        assert adapter._outcome(turn) == ("Yes.", "")
+        turn.final = ""
+        assert adapter._outcome(turn) == ("", "empty_reply")
+        turn.attachments = [("/tmp/chart.png", "")]  # Hermes cut it out of the final reply
+        assert adapter._outcome(turn) == ("/tmp/chart.png", "")
+        turn.final = "Here it is:"
+        assert adapter._outcome(turn) == ("Here it is:\n/tmp/chart.png", "")
+        turn.ended = TurnEnded(turn_exit_reason="early_return", completed=False, interrupted=False, failed=True)
+        turn.final = "Failure notice"
+        assert adapter._outcome(turn) == ("", "agent_failed")
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("fields, expected", [
     ({"ended": {}, "answer": "Yes.", "final": "Yes."}, ("Yes.", "")),
     ({"ended": {}, "answer": "Yes.", "final": "Reasoning: hm\n\nYes.\n\n_fake, 2 s_"}, ("Yes.", "")),
     ({"ended": {}, "answer": "key sk-1", "final": "key ***"}, ("key ***", "")),  # Hermes redacted it
     ({"ended": {}, "answer": "NO_REPLY"}, ("", "empty_reply")),
+    ({"ended": {}, "final": "Reasoning: hm"}, ("", "interrupted")),  # reload missed reply_ready
+    ({"ended": {}, "answer": "", "final": "_fake, 2 s_"}, ("", "empty_reply")),
     ({"ended": {}, "answer": REPORT, "final": "See  and  now.",
-      "attachments": ["https://example.com/a.png", "/tmp/r.pdf"]}, (REPORT, "")),
+      "attachments": [("https://example.com/a.png", "x"), ("/tmp/r.pdf", "")]}, (REPORT, "")),
     ({"ended": {}, "answer": "key sk-1 in /tmp/r.pdf", "final": "key *** in",
-      "attachments": ["/tmp/r.pdf"]}, ("key *** in\n/tmp/r.pdf", "")),
-    ({"ended": {}, "answer": "MEDIA:/tmp/r.pdf", "attachments": ["/tmp/r.pdf"]}, ("/tmp/r.pdf", "")),
+      "attachments": [("/tmp/r.pdf", "")]}, ("key *** in\n/tmp/r.pdf", "")),
+    ({"ended": {}, "answer": "MEDIA:/tmp/r.pdf", "attachments": [("/tmp/r.pdf", "")]}, ("/tmp/r.pdf", "")),
+    ({"ended": {}, "answer": "Look: ![key sk-1](/a.png)", "final": "Look:",
+      "attachments": [("/a.png", "key ***")]}, ("Look:\nkey *** /a.png", "")),
     ({"ended": {"failed": True}, "final": "Sorry, the provider failed"}, ("", "agent_failed")),
     ({"ended": {"interrupted": True}, "final": "partial"}, ("", "interrupted")),
     ({"stopped": True, "ended": {}, "answer": "Yes.", "final": "Yes."}, ("", "interrupted")),
@@ -747,6 +1131,29 @@ def test_outcome(make, fields, expected):
             turn.ended = TurnEnded(**fields["ended"])
         return make("https://sqs.us-east-1.amazonaws.com/1/a")._outcome(turn)
     assert asyncio.run(run()) == expected
+
+
+@pytest.mark.parametrize("display", ["{}", "Reasoning: hm\n\n{}\n\n_fake, 2 s_"])
+def test_links_and_files_go_back_into_the_answer(tmp_path, display):
+    """With Hermes' own code for cutting them out. What it hid stays hidden, also in the label of an image."""
+    from agent.redact import redact_sensitive_text
+    from gateway.platforms.base import BasePlatformAdapter as Hermes
+    from sqs.messages import with_attachments
+    path, image = tmp_path / "r.pdf", "https://example.com/a.png"
+    path.write_bytes(b"x")
+    secrets = "sk-proj-" + "aB3dE5gH7jK9mN1pQ3sT5vW7xY9z" * 2, '{"password": "!@#%^&()-+"}'
+    for label in ("the report", *secrets):
+        for answer in (f"See ![{label}]({image}) now.", f"![{label}]({image})", f"![Sales]({image}) ![{label}]({image})",
+                       f"{label} is in {path}.", f"{label} ![]({image})", f"See [{label}]({path}).", f"{label} MEDIA:{path}"):
+            media, final = Hermes.extract_media(display.format(redact_sensitive_text(answer, force=True)))
+            images, final = Hermes.extract_images(final)
+            files, final = Hermes.extract_local_files(final)
+            result = with_attachments(answer, final, [*images, *((name, "") for name in (*dict(media), *files))])
+            assert (image if image in answer else str(path)) in result and (label not in result or label == "the report")
+            if display == "{}":
+                assert ("Sales" in result) == ("Sales" in answer)
+                if label == "the report" and f"]({path})" not in answer:
+                    assert result == answer.replace("MEDIA:", "")
 
 
 @pytest.mark.parametrize("target", ["table", "queue", "fifo"])

@@ -160,16 +160,21 @@ def strip_markdown(text: str) -> str:
     return text.strip()
 
 
-def with_attachments(answer: str, final: str, sources: list[str]) -> str:
-    """The answer with the links and paths that Hermes cut out of ``final`` to send as attachments. That is the
-    model's own ``answer``, unless Hermes changed more than that, such as a secret; then they follow ``final``."""
+def with_attachments(answer: str, final: str, attachments: list[tuple[str, str]]) -> str:
+    """The answer with the links and paths, ``(source, caption)``, that Hermes cut out of ``final`` to send as
+    attachments. That is the model's own ``answer``, unless Hermes changed more than that, such as a secret; then they
+    follow ``final``. The label of an image isn't in ``final``, only in its caption."""
     def squash(text: str) -> str:
         return "".join(text.split())
 
-    left = answer
-    for source in sources:
+    left, labels = answer, []
+    for source, _ in attachments:
         name = re.escape(source)
+        labels += re.findall(rf"!\[([^\]]*)\]\({name}\)", answer)
         left = re.sub(rf"!?\[[^\]\n]*\]\({name}\)|<img\b[^>]*{name}[^>]*>|(?:MEDIA:\s*)?[`\"']?{name}[`\"']?", "", left)
-    if squash(left) == squash(final):
+    same = bool(answer) and squash(left) == squash(final)
+    if same and all(any(squash(label) in squash(caption) for _, caption in attachments) for label in labels):
         return re.sub(r"MEDIA:\s*(?=\S)", "", answer)
-    return "\n".join([final, *(source for source in dict.fromkeys(sources) if source not in final)]).strip()
+    # Without the model's own answer, the captions are all that is left of the labels.
+    missing = [f"{caption} {source}".strip() if same else source for source, caption in attachments if source not in final]
+    return "\n".join([final, *dict.fromkeys(missing)]).strip()

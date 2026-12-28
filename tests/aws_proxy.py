@@ -59,7 +59,9 @@ class Proxy:
         ready = threading.Event()
 
         async def serve():
-            server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+            # The large limit keeps the reader from pausing. If it pauses while start_tls() is at work, asyncio later
+            # resumes the wrong transport and a large upload hangs.
+            server = await asyncio.start_server(self._client, "127.0.0.1", 0, limit=4 * 2**20)
             self.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             ready.set()
             await asyncio.Event().wait()
