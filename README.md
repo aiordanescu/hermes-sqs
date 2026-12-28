@@ -30,9 +30,17 @@ Then set at least these in `~/.hermes/.env` and restart the gateway:
 SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/requests
 SQS_ALLOWED_USERS=requests
 SQS_REPLY_TABLE=replies
+SQS_ACCESS_KEY_ID=<key id>
+SQS_SECRET_ACCESS_KEY=<secret>
 ```
 
 `Polling queue requests, replies go to table replies` in the gateway log means it works.
+
+The key is for an IAM user that can do [only what the plugin needs](#security). Both parts are required. The plugin never uses
+AWS credentials it finds on the host (`AWS_ACCESS_KEY_ID`, `~/.aws`, an instance role): with several Hermes profiles on one
+machine, those can belong to another AWS account. Without its own key it refuses to connect and to send.
+
+**Updating from 0.4 or earlier:** if you relied on the host's AWS credentials, set both keys before you restart the gateway.
 
 **Updating from 0.1:** replace the folder and restart the gateway. The list of handled requests moves along by itself. Each
 conversation starts fresh once, because Hermes now files them under the queue's name.
@@ -51,7 +59,7 @@ Settings go in the environment or in `config.yaml`. The environment wins.
 | `SQS_REPLY_TTL_SECONDS` | `reply_ttl_seconds` | `86400` | Lifetime of a table item |
 | `SQS_OUTBOUND_QUEUE_URL` | `outbound_queue_url` | none | Queue for [messages of its own](#messages-of-its-own) |
 | `SQS_REGION` | `region` | from the queue URL | AWS region |
-| `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | | normal AWS credentials | Keys for this plugin only |
+| `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | | required | AWS key for this plugin, never taken from the host |
 | `SQS_MAX_CONCURRENCY` | `max_concurrency` | `4` | Messages held at once, running or waiting (1-50) |
 | `SQS_MAX_REPLY_CHARS` | `max_reply_chars` | `60000` | Cut longer answers at a sentence end |
 | `SQS_VOICE_STYLE` | `voice_style` | `false` | Ask for short spoken answers in few steps, and strip markdown |
@@ -266,7 +274,7 @@ as it does for every platform.
 
 `requests.db` holds an answer only until it is delivered.
 
-The gateway's AWS identity needs this and nothing more. Keep the statement for your reply target and drop the other. The last
+The plugin's IAM user needs this and nothing more. Keep the statement for your reply target and drop the other. The last
 one is also for the outbound queue; list both queues if you use both:
 
 ```json

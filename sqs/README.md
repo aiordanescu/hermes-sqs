@@ -21,10 +21,14 @@ your Hermes home and restart the gateway:
 SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/requests
 SQS_ALLOWED_USERS=requests
 SQS_REPLY_TABLE=replies
+SQS_ACCESS_KEY_ID=<key id>
+SQS_SECRET_ACCESS_KEY=<secret>
 ```
 
-`SQS_ALLOWED_USERS` is the queue's name. AWS credentials come from `SQS_ACCESS_KEY_ID` and `SQS_SECRET_ACCESS_KEY`, or from the
-normal AWS credential chain. Send a message:
+`SQS_ALLOWED_USERS` is the queue's name. The key is for an IAM user with access to these resources only. Both parts are required:
+the plugin never uses AWS credentials it finds on the host, and without its own key it refuses to connect and to send.
+
+Send a message:
 
 ```sh
 aws sqs send-message --queue-url "$SQS_QUEUE_URL" \

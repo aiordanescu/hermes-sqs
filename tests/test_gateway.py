@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import AWS_ENV, ROOT, needs_hermes, wait_for
+from conftest import AWS_ENV, PLUGIN_KEYS, ROOT, needs_hermes, wait_for
 
 pytestmark = needs_hermes
 
@@ -37,7 +37,7 @@ class Gateway:
         paths = [p for p in sys.path if p and not p.startswith(str(ROOT))]
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.home), "TMPDIR": str(home),
-            "PYTHONPATH": os.pathsep.join(paths), "PYTHONUNBUFFERED": "1", **AWS_ENV,
+            "PYTHONPATH": os.pathsep.join(paths), "PYTHONUNBUFFERED": "1", **AWS_ENV, **PLUGIN_KEYS,
             "AWS_ENDPOINT_URL": aws.url, "SQS_QUEUE_URL": queue_url,
             "SQS_ALLOWED_USERS": queue_url.rpartition("/")[2], **env}
         self.log_path = home / "gateway.log"
@@ -399,3 +399,18 @@ def test_proxy_mode_is_refused(aws, model, gateway):
     aws.put(queue, body="[[say hello]]")
     gw = gateway(queue, ready="SQS does not work in gateway proxy mode", GATEWAY_PROXY_URL="http://127.0.0.1:9")
     assert "Polling queue" not in gw.log() and aws.left(queue) == 1
+
+
+@pytest.mark.parametrize("missing", PLUGIN_KEYS)
+def test_the_hosts_aws_credentials_are_not_used(aws, model, gateway, missing):
+    """The host has a working key in AWS_ACCESS_KEY_ID. Neither the gateway nor ``hermes send`` may take it."""
+    queue, outbound = aws.queue(), aws.queue("outbound")
+    aws.put(queue, body="[[say hello]]")
+    aws.signers.clear()
+    gw = gateway(queue, ready=f"Not set in this Hermes profile: {missing}", SQS_OUTBOUND_QUEUE_URL=outbound,
+                 **{missing: ""})
+    sent = subprocess.run([sys.executable, "-m", "hermes_cli.main", "send", "--to", "sqs:alert", "hi"], env=gw.env,
+                          cwd=gw.home.parent, capture_output=True, text=True, timeout=60)
+    assert sent.returncode != 0 and missing in sent.stdout + sent.stderr
+    assert "Polling queue" not in gw.log() and aws.signers == {}
+    assert aws.left(queue) == 1 and aws.left(outbound) == 0

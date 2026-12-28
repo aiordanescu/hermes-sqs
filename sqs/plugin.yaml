@@ -1,7 +1,7 @@
 name: sqs-platform
 label: Amazon SQS
 kind: platform
-version: 0.4.0
+version: 0.5.0
 requires_hermes: ">=1.1.0"
 description: >
   Amazon SQS gateway adapter for Hermes Agent.
@@ -22,6 +22,14 @@ requires_env:
     description: "URL of the request queue"
     prompt: "SQS request queue URL"
     password: false
+  - name: SQS_ACCESS_KEY_ID
+    description: "AWS access key id for this plugin. The host's own AWS credentials are never used"
+    prompt: "AWS access key id"
+    password: true
+  - name: SQS_SECRET_ACCESS_KEY
+    description: "Secret key that belongs to SQS_ACCESS_KEY_ID"
+    prompt: "AWS secret access key"
+    password: true
 optional_env:
   - name: SQS_ALLOWED_USERS
     description: "Names of the queues allowed to talk to the agent (comma-separated)"
@@ -51,14 +59,6 @@ optional_env:
     description: "AWS region (default: taken from the queue URL)"
     prompt: "AWS region (or empty)"
     password: false
-  - name: SQS_ACCESS_KEY_ID
-    description: "Access key for this plugin only (default: the normal AWS credential chain)"
-    prompt: "AWS access key id (or empty)"
-    password: true
-  - name: SQS_SECRET_ACCESS_KEY
-    description: "Secret key that belongs to SQS_ACCESS_KEY_ID"
-    prompt: "AWS secret access key (or empty)"
-    password: true
   - name: SQS_MAX_CONCURRENCY
     description: "Messages held at once, running or waiting for their conversation (default 4)"
     prompt: "Max messages at once (or empty)"

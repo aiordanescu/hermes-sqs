@@ -2,8 +2,8 @@
 
 config.yaml ``platforms.sqs.extra`` (each key also as an env var, which wins): ``queue_url`` (required),
 ``reply_queue_url`` or ``reply_table``, ``reply_ttl_seconds``, ``region``, ``max_concurrency``,
-``max_reply_chars``, ``voice_style``, ``outbound_queue_url``. Credentials come from the normal AWS chain, or from
-SQS_ACCESS_KEY_ID / SQS_SECRET_ACCESS_KEY. SQS_ALLOWED_USERS lists queue names.
+``max_reply_chars``, ``voice_style``, ``outbound_queue_url``. Credentials come only from SQS_ACCESS_KEY_ID and
+SQS_SECRET_ACCESS_KEY of the Hermes profile, both required. SQS_ALLOWED_USERS lists queue names.
 Identity: whoever may write to the queue may talk to the agent. ``user_id`` and ``chat_id`` are the queue
 name and ``thread_id`` is the conversation; the ``sender`` field is an unverified label and grants nothing.
 
@@ -33,8 +33,7 @@ try:
     import boto3
     from boto3.dynamodb.types import TypeSerializer
     from botocore.config import Config
-    from botocore.exceptions import (
-        ClientError, CredentialRetrievalError, NoCredentialsError, NoRegionError, PartialCredentialsError)
+    from botocore.exceptions import ClientError, NoRegionError
     BOTO3_AVAILABLE = True
 except ImportError:
     BOTO3_AVAILABLE = False
@@ -165,8 +164,7 @@ def _error_code(exc: BaseException) -> str:
 
 def _needs_fixing(exc: BaseException) -> bool:
     """An error that waiting will not cure, unlike an outage or throttling."""
-    return _error_code(exc) in _MISSING_CODES | _AUTH_CODES or isinstance(
-        exc, (NoCredentialsError, PartialCredentialsError, CredentialRetrievalError))
+    return _error_code(exc) in _MISSING_CODES | _AUTH_CODES
 
 
 def _queue_name(url: str) -> str:
@@ -194,10 +192,12 @@ def _region(services: Services, settings: PlatformSettings, url: str) -> str:
 
 
 def _keys(services: Services) -> dict[str, str]:
-    if key_id := (services.secrets.get("SQS_ACCESS_KEY_ID") or "").strip():
-        return {"aws_access_key_id": key_id,
-                "aws_secret_access_key": (services.secrets.get("SQS_SECRET_ACCESS_KEY") or "").strip()}
-    return {}
+    """The profile's own AWS key, whole or not at all. Without one boto3 would sign in with whatever the host has,
+    which can be another profile's AWS account."""
+    keys = {name: (services.secrets.get(name) or "").strip() for name in ("SQS_ACCESS_KEY_ID", "SQS_SECRET_ACCESS_KEY")}
+    if missing := [name for name, value in keys.items() if not value]:
+        raise ValueError(f"Not set in this Hermes profile: {', '.join(missing)}. The host's AWS credentials are not used")
+    return {"aws_access_key_id": keys["SQS_ACCESS_KEY_ID"], "aws_secret_access_key": keys["SQS_SECRET_ACCESS_KEY"]}
 
 
 def _voice(services: Services, settings: PlatformSettings) -> bool:
@@ -239,11 +239,15 @@ async def _send_outbound(services: Services, message: Outbound, settings: Platfo
                         MAX_REPLY_CHARS)
     except (TypeError, ValueError) as exc:
         return refuse(f"Bad SQS setting: {exc}")
+    try:
+        keys = _keys(services)
+    except ValueError as exc:
+        return refuse(str(exc))
     record = outbound_record(message.chat_id, *cut_at_sentence(text, limit))
     fifo = {"MessageGroupId": record["kind"], "MessageDeduplicationId": record["id"]}
 
     def put() -> None:
-        session = boto3.session.Session(region_name=_region(services, settings, url) or None, **_keys(services))
+        session = boto3.session.Session(region_name=_region(services, settings, url) or None, **keys)
         config = Config(connect_timeout=5, read_timeout=10, retries={"mode": "standard", "max_attempts": 3})
         session.client("sqs", config=config).send_message(
             QueueUrl=url, MessageBody=json.dumps(record, ensure_ascii=False),
@@ -288,7 +292,7 @@ class SqsTransport:
         self._reply_table = text("reply_table")
         self._region = _region(services, settings, self._queue_url)
         self._voice = _voice(services, settings)
-        self._keys = _keys(services)
+        self._keys: Optional[dict[str, str]] = None
         self._config_error = ""
 
         def number(key: str, default: int, low: int, high: int) -> int:
@@ -308,6 +312,10 @@ class SqsTransport:
             self._config_error = "The reply queue must not be the request queue"
         elif (outbound := _outbound_url(services, settings)) and outbound in (self._queue_url, self._reply_queue_url):
             self._config_error = "The outbound queue must be a queue of its own"
+        try:
+            self._keys = _keys(services)
+        except ValueError as exc:
+            self._config_error = self._config_error or str(exc)
         self._store = RequestStore(services.data_dir)
         self._sqs = self._dynamodb = None
         self._dispatch: Optional[Dispatch] = None
@@ -848,7 +856,7 @@ plugin.platform(Platform(
     send_policy=SendPolicy(all_sends=True, max_length=MAX_REPLY_CHARS),
     cards=True,  # only to answer approval prompts at once; see SqsTransport.send
     allowed_users_env="SQS_ALLOWED_USERS", allow_all_env="SQS_ALLOW_ALL_USERS",
-    required_env=("SQS_QUEUE_URL",), install_hint="pip install boto3",
+    required_env=("SQS_QUEUE_URL", "SQS_ACCESS_KEY_ID", "SQS_SECRET_ACCESS_KEY"), install_hint="pip install boto3",
     dashboard=PlatformDashboard(description="Send requests to Hermes through an Amazon SQS queue."),
     traits=PlatformTraits(supports_message_editing=False, splits_long_messages=True, display_tier="minimal",
                           platform_hint=PLATFORM_HINT, emoji="\U0001f4e8")))

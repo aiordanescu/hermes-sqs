@@ -23,6 +23,8 @@ AWS_ENV = {
     "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost",
 }
 os.environ.update(AWS_ENV)
+# The plugin's own key. The one in AWS_ENV stands for the host's, which the plugin must never use.
+PLUGIN_KEYS = {"SQS_ACCESS_KEY_ID": "plugin-key", "SQS_SECRET_ACCESS_KEY": "plugin-secret"}
 # For the tests that import Hermes in this process: never the user's own Hermes home.
 os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-sqs-test-")
 atexit.register(shutil.rmtree, os.environ["HERMES_HOME"], ignore_errors=True)
@@ -43,6 +45,7 @@ class FakeAws:
         self._app = DomainDispatcherApplication(create_backend_app)
         self.error, self.only = None, ""
         self.calls = []
+        self.signers = {}  # access key id -> the calls it signed
         self._server = make_server("127.0.0.1", 0, self._wsgi, threaded=True)
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -53,6 +56,8 @@ class FakeAws:
     def _wsgi(self, environ, start_response):
         target = environ.get("HTTP_X_AMZ_TARGET", "").rpartition(".")[2]
         self.calls.append(target)
+        signer = environ.get("HTTP_AUTHORIZATION", "").partition("Credential=")[2].partition("/")[0]
+        self.signers.setdefault(signer, []).append(target)
         if self.error and self.only in target:
             status, code = self.error
             start_response(f"{status} Error", [("Content-Type", "application/x-amz-json-1.0")])
@@ -114,6 +119,7 @@ def aws_server():
 @pytest.fixture
 def aws(aws_server):
     aws_server.calls.clear()
+    aws_server.signers.clear()
     yield aws_server
     aws_server.fail()
 

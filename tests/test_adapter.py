@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import needs_hermes, wait_for
+from conftest import PLUGIN_KEYS, needs_hermes, wait_for
 
 pytestmark = needs_hermes
 
@@ -46,7 +46,7 @@ def make(aws, tmp_path, monkeypatch):
     adapter._hooks_run.clear()
 
     def build(queue_url, secrets=None, **extra):
-        services = SimpleNamespace(secrets=secrets or {}, data_dir=tmp_path / "data", legacy_data_dir=tmp_path / "old")
+        services = SimpleNamespace(secrets={**PLUGIN_KEYS, **(secrets or {})}, data_dir=tmp_path / "data", legacy_data_dir=tmp_path / "old")
         one = adapter.SqsTransport(services, PlatformSettings(enabled=True, extra={"queue_url": queue_url, **extra}))
         one.WAIT_SECONDS, one.REPLY_RETRY_SECONDS, one.SETTLE_SECONDS = 1, (), 0
         return one
@@ -109,6 +109,50 @@ def test_a_queue_that_may_not_be_served_is_not_read(aws, make, secrets, allowed)
     assert asyncio.run(host.connect(adapter)) is False
     assert [retryable for _, retryable in host.failures] == [False]
     assert aws.calls == []
+
+
+NO_KEY = [{"SQS_ACCESS_KEY_ID": None}, {"SQS_SECRET_ACCESS_KEY": " "}, dict.fromkeys(PLUGIN_KEYS, "")]
+
+
+@pytest.mark.parametrize("secrets", NO_KEY)
+def test_no_connection_without_a_whole_key(aws, make, secrets):
+    queue, table = aws.queue(), aws.table()
+    adapter, host = make(queue, secrets, reply_table=table), Host()
+    aws.signers.clear()
+    assert asyncio.run(host.connect(adapter)) is False
+    (reason, retryable), = host.failures
+    assert not retryable and all((name in reason) == (name in secrets) for name in PLUGIN_KEYS)
+    assert "plugin-key" not in reason and "plugin-secret" not in reason
+    with pytest.raises(TypeError):  # not even without the check in connect()
+        adapter._make_clients()
+    assert aws.signers == {}
+
+
+@pytest.mark.parametrize("secrets", NO_KEY)
+def test_no_message_of_its_own_without_a_whole_key(aws, make, secrets):
+    from hermes_sdk.platform import Outbound
+    queue = aws.queue("outbound")
+    aws.signers.clear()
+    receipt = outbound(make, Outbound("alert", "hi"), secrets, outbound_queue_url=queue)
+    assert (receipt.success, receipt.permanent) == (False, True)
+    assert all((name in receipt.error) == (name in secrets) for name in PLUGIN_KEYS)
+    assert aws.signers == {}
+
+
+def test_every_call_is_signed_with_the_plugins_key(aws, make):
+    from hermes_sdk.platform import Outbound
+    queue, table, out = aws.queue(), aws.table(), aws.queue("outbound")
+
+    async def run():
+        adapter = make(queue, reply_table=table, outbound_queue_url=out)
+        finished(adapter, "r-1")
+        aws.signers.clear()
+        assert await Host().connect(adapter)
+        await until(lambda: {"PutItem", "ReceiveMessage"} <= set(aws.calls))
+        assert (await adapter.send(Outbound("alert", "hi"))).success
+        await adapter.disconnect()
+        assert list(aws.signers) == ["plugin-key"] and "SendMessage" in aws.signers["plugin-key"]
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("error", [(400, "InvalidClientTokenId"), (400, "AccessDenied"), (400, "QueueDoesNotExist"),
@@ -556,7 +600,7 @@ def outbound(make, message, secrets=None, **extra):
     """Send one message the way Hermes does without a gateway."""
     from hermes_sdk.platform import PlatformSettings
     from sqs import adapter
-    services = SimpleNamespace(secrets=secrets or {})
+    services = SimpleNamespace(secrets={**PLUGIN_KEYS, **(secrets or {})})
     return asyncio.run(adapter._send_outbound(services, message, PlatformSettings(enabled=True, extra=extra)))
 
 
